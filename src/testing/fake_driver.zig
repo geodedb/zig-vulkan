@@ -27,9 +27,21 @@ pub const State = struct {
     devices_created: u32 = 0,
     memory_live: i32 = 0,
     memory_allocated: u32 = 0,
-    /// Every block freed, by the order in which it was allocated.
+    /// The first blocks freed, by the order in which they were allocated.
     memory_freed: [16]u32 = undefined,
     memory_freed_count: usize = 0,
+    /// Size of every live block; 0 marks a block that is free. Freeing such a
+    /// block panics, as a double free of VkDeviceMemory.
+    memory_sizes: [1024]u64 = @splat(0),
+    /// Give a new block the handle of a freed one, as real drivers may.
+    reuse_memory_handles: bool = false,
+    /// What the device wrote to all of mapped memory. As on hardware without
+    /// coherency, the host only sees it after an invalidate.
+    device_byte: ?u8 = null,
+    invalidated: ?types.MappedMemoryRange = null,
+    flushed: ?types.MappedMemoryRange = null,
+    /// The first byte of `flushed` at the time of the flush.
+    flushed_byte: u8 = 0,
     buffers_live: i32 = 0,
     messengers_live: i32 = 0,
     messengers_created: u32 = 0,
@@ -82,12 +94,21 @@ pub fn bufferContext(allocator: std.mem.Allocator, properties: types.PhysicalDev
     var ctx: Context = undefined;
     ctx.allocator = allocator;
     ctx.device = fakeHandle(types.Device, 0x4000);
+    ctx.physical_device = fakeHandle(types.PhysicalDevice, 0x3000);
+    ctx.instance_dispatch = .{};
     ctx.device_dispatch = memoryDispatch();
     ctx.device_dispatch.vkCreateBuffer = functions.vkCreateBuffer;
     ctx.device_dispatch.vkDestroyBuffer = functions.vkDestroyBuffer;
     ctx.device_dispatch.vkGetBufferMemoryRequirements = functions.vkGetBufferMemoryRequirements;
     ctx.device_dispatch.vkBindBufferMemory = functions.vkBindBufferMemory;
+    ctx.device_dispatch.vkFlushMappedMemoryRanges = functions.vkFlushMappedMemoryRanges;
+    ctx.device_dispatch.vkInvalidateMappedMemoryRanges = functions.vkInvalidateMappedMemoryRanges;
     ctx.memory_properties = properties;
+    ctx.device_properties = std.mem.zeroes(types.PhysicalDeviceProperties);
+    ctx.device_properties.limits.non_coherent_atom_size = 64;
+    ctx.device_properties.limits.min_storage_buffer_offset_alignment = 16;
+    ctx.device_properties.limits.min_uniform_buffer_offset_alignment = 16;
+    ctx.gpu_allocator = .init(ctx.device, ctx.device_dispatch, properties, allocator);
     return ctx;
 }
 
@@ -99,6 +120,15 @@ pub fn memoryDispatch() loader.DeviceDispatch {
         .vkMapMemory = functions.vkMapMemory,
         .vkUnmapMemory = functions.vkUnmapMemory,
     };
+}
+
+/// The size of a live block, or 0 if it was freed.
+pub fn memorySize(memory: types.DeviceMemory) u64 {
+    return state.memory_sizes[memoryIndex(memory)];
+}
+
+fn memoryIndex(memory: types.DeviceMemory) usize {
+    return (@intFromPtr(memory) - memory_base) / 0x100;
 }
 
 /// A device dispatch table with only the descriptor set layout functions.
@@ -215,15 +245,23 @@ const functions = struct {
     }
     pub fn vkDestroyCommandPool(_: types.Device, _: types.CommandPool, _: ?*const anyopaque) callconv(.c) void {}
 
-    pub fn vkAllocateMemory(_: types.Device, _: *const types.MemoryAllocateInfo, _: ?*const anyopaque, out: *types.DeviceMemory) callconv(.c) types.Result {
+    pub fn vkAllocateMemory(_: types.Device, info: *const types.MemoryAllocateInfo, _: ?*const anyopaque, out: *types.DeviceMemory) callconv(.c) types.Result {
         if (state.allocate_result != .success) return state.allocate_result;
-        out.* = fakeHandle(types.DeviceMemory, memory_base + state.memory_allocated * 0x100);
+        const index = if (state.reuse_memory_handles)
+            std.mem.indexOfScalar(u64, &state.memory_sizes, 0).?
+        else
+            state.memory_allocated;
+        state.memory_sizes[index] = info.allocation_size;
+        out.* = fakeHandle(types.DeviceMemory, memory_base + index * 0x100);
         state.memory_live += 1;
         state.memory_allocated += 1;
         return .success;
     }
     pub fn vkFreeMemory(_: types.Device, memory: types.DeviceMemory, _: ?*const anyopaque) callconv(.c) void {
-        state.memory_freed[state.memory_freed_count] = @intCast((@intFromPtr(memory) - memory_base) / 0x100);
+        const index = memoryIndex(memory);
+        if (state.memory_sizes[index] == 0) @panic("double free of VkDeviceMemory");
+        state.memory_sizes[index] = 0;
+        if (state.memory_freed_count < state.memory_freed.len) state.memory_freed[state.memory_freed_count] = @intCast(index);
         state.memory_freed_count += 1;
         state.memory_live -= 1;
     }
@@ -233,6 +271,21 @@ const functions = struct {
         return state.map_result;
     }
     pub fn vkUnmapMemory(_: types.Device, _: types.DeviceMemory) callconv(.c) void {}
+
+    pub fn vkFlushMappedMemoryRanges(_: types.Device, count: u32, ranges: [*]const types.MappedMemoryRange) callconv(.c) types.Result {
+        std.debug.assert(count == 1);
+        state.flushed = ranges[0];
+        state.flushed_byte = mapping[@intCast(ranges[0].offset)];
+        return .success;
+    }
+    pub fn vkInvalidateMappedMemoryRanges(_: types.Device, count: u32, ranges: [*]const types.MappedMemoryRange) callconv(.c) types.Result {
+        std.debug.assert(count == 1);
+        state.invalidated = ranges[0];
+        const offset: usize = @intCast(ranges[0].offset);
+        const end = if (ranges[0].size == types.WHOLE_SIZE) mapping.len else offset + @as(usize, @intCast(ranges[0].size));
+        if (state.device_byte) |byte| @memset(mapping[offset..end], byte);
+        return .success;
+    }
 
     pub fn vkCreateBuffer(_: types.Device, _: *const types.BufferCreateInfo, _: ?*const anyopaque, out: *types.Buffer) callconv(.c) types.Result {
         out.* = fakeHandle(types.Buffer, 0x9000);

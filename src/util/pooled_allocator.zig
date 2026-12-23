@@ -35,6 +35,14 @@
 //! // Check statistics
 //! const stats = allocator.getStats();
 //! ```
+//!
+//! ## Images
+//!
+//! The allocator places resources next to each other without knowing their kind,
+//! so it suits buffers and linear images. An image with optimal tiling must not
+//! share a `bufferImageGranularity` page with them. To allocate one anyway,
+//! round both the size and the alignment of its requirements up to
+//! `PhysicalDeviceLimits.buffer_image_granularity`.
 
 const std = @import("std");
 
@@ -273,6 +281,8 @@ pub const Suballocation = struct {
     is_dedicated: bool,
     /// Internal: chunk index for pool tracking
     chunk_index: u32,
+    /// Internal: tells this chunk from others that had the same index before
+    chunk_generation: u64 = 0,
 
     /// Get mapped pointer as typed slice
     /// Returns null if not mapped, size is not a multiple of sizeof(T), or pointer is misaligned
@@ -326,6 +336,8 @@ const MemoryChunk = struct {
     /// Whether this chunk slot has been freed (for stable index preservation)
     /// Freed dedicated chunks keep their slot to prevent index invalidation
     is_freed: bool = false,
+    /// Unique per chunk. The slot and even the memory handle can come back.
+    generation: u64 = 0,
 
     fn init(
         memory: types.DeviceMemory,
@@ -424,33 +436,19 @@ const MemoryChunk = struct {
             const actual_size = Alignment.addChecked(size, offset_waste) orelse return null;
             const new_offset = Alignment.addChecked(aligned_offset, size) orelse return null;
 
-            // Update or remove the free region
-            if (region.size == actual_size) {
-                // Exact fit - remove region
-                _ = self.free_regions.orderedRemove(idx);
-            } else if (offset_waste > 0 and region.size > actual_size) {
-                // Split into two: waste at start, remainder at end
-                self.free_regions.items[idx] = .{
-                    .offset = new_offset,
-                    .size = region.size - actual_size,
-                };
-                // Add waste region at start if significant
-                if (offset_waste >= 64) {
-                    self.free_regions.insert(host_allocator, idx, .{
-                        .offset = region.offset,
-                        .size = offset_waste,
-                    }) catch |e| {
-                        std.log.debug("MemoryChunk.allocate: failed to track waste region: {s} - minor fragmentation", .{
-                            @errorName(e),
-                        });
-                    };
-                }
+            // What stays free: the alignment padding before the allocation and
+            // the remainder after it. Either may be empty.
+            const padding = FreeRegion{ .offset = region.offset, .size = offset_waste };
+            const remainder = FreeRegion{ .offset = new_offset, .size = region.size - actual_size };
+            if (padding.size > 0 and remainder.size > 0) {
+                self.free_regions.insert(host_allocator, idx + 1, remainder) catch return null;
+                self.free_regions.items[idx] = padding;
+            } else if (padding.size > 0) {
+                self.free_regions.items[idx] = padding;
+            } else if (remainder.size > 0) {
+                self.free_regions.items[idx] = remainder;
             } else {
-                // Just shrink from the start
-                self.free_regions.items[idx] = .{
-                    .offset = new_offset,
-                    .size = region.size - actual_size,
-                };
+                _ = self.free_regions.orderedRemove(idx);
             }
 
             self.allocation_count += 1;
@@ -458,6 +456,16 @@ const MemoryChunk = struct {
         }
 
         return null;
+    }
+
+    /// Whether a range lies in this chunk and none of it is free
+    fn isAllocated(self: *const MemoryChunk, offset: u64, size: u64) bool {
+        const end = Alignment.addChecked(offset, size) orelse return false;
+        if (end > self.size) return false;
+        for (self.free_regions.items) |region| {
+            if (region.offset < end and offset < region.offset + region.size) return false;
+        }
+        return true;
     }
 
     /// Free an allocation within this chunk
@@ -636,6 +644,9 @@ pub const PooledAllocator = struct {
     /// Statistics
     stats: AllocatorStats,
 
+    /// Generation of the last chunk created
+    last_generation: u64 = 0,
+
     const Self = @This();
 
     /// Initialize the pooled allocator
@@ -729,6 +740,7 @@ pub const PooledAllocator = struct {
                     .usage = usage,
                     .is_dedicated = false,
                     .chunk_index = @intCast(chunk_idx),
+                    .chunk_generation = chunk.generation,
                 };
             }
         }
@@ -786,6 +798,7 @@ pub const PooledAllocator = struct {
 
         // Create chunk
         var chunk = MemoryChunk.init(memory, chunk_size, memory_type_index, mapped_base, false, self.host_allocator);
+        chunk.generation = self.nextGeneration();
 
         // Allocate from the new chunk
         const alloc_result = chunk.allocate(size, alignment, self.host_allocator) orelse {
@@ -824,6 +837,7 @@ pub const PooledAllocator = struct {
             .usage = usage,
             .is_dedicated = false,
             .chunk_index = chunk_idx,
+            .chunk_generation = chunk.generation,
         };
     }
 
@@ -866,7 +880,7 @@ pub const PooledAllocator = struct {
         }
 
         var pool = &self.pools[memory_type_index].?;
-        const chunk = MemoryChunk.init(
+        var chunk = MemoryChunk.init(
             memory,
             aligned_size,
             memory_type_index,
@@ -874,6 +888,7 @@ pub const PooledAllocator = struct {
             true, // is_dedicated
             self.host_allocator,
         );
+        chunk.generation = self.nextGeneration();
 
         const chunk_idx = pool.store(chunk, self.host_allocator) catch {
             self.dispatch.vkFreeMemory.?(self.device, memory, null);
@@ -897,37 +912,60 @@ pub const PooledAllocator = struct {
             .usage = usage,
             .is_dedicated = true,
             .chunk_index = chunk_idx,
+            .chunk_generation = chunk.generation,
         };
     }
 
+    fn nextGeneration(self: *Self) u64 {
+        self.last_generation += 1;
+        return self.last_generation;
+    }
+
     /// Free a suballocation
+    ///
+    /// A second free of the same allocation is ignored with a warning, unless
+    /// the range has been allocated again from the same chunk in the meantime:
+    /// then it cannot be told from a free of the new allocation.
     pub fn free(self: *Self, alloc: Suballocation) void {
-        if (self.pools[alloc.memory_type_index]) |*pool| {
-            if (alloc.chunk_index < pool.chunks.items.len) {
-                const chunk = &pool.chunks.items[alloc.chunk_index];
-                if (chunk.is_freed) return;
+        const chunk = self.findChunk(alloc) orelse {
+            std.log.warn("PooledAllocator.free: ignored, allocation at offset {d} is not live (freed twice?)", .{alloc.offset});
+            return;
+        };
 
-                if (alloc.is_dedicated) {
-                    // Free the entire allocation; the empty slot keeps the
-                    // indices of other live suballocations valid.
-                    self.stats.current_block_count -|= 1; // Saturating subtract
-                    self.stats.pool_capacity -|= chunk.size;
-                    chunk.release(self.device, self.dispatch, self.host_allocator);
-                } else {
-                    // Return to free list
-                    chunk.free(
-                        alloc.offset,
-                        alloc.size,
-                        self.host_allocator,
-                        self.config.enable_defrag_on_free,
-                    );
+        if (alloc.is_dedicated) {
+            // Free the entire allocation; the empty slot keeps the
+            // indices of other live suballocations valid.
+            self.stats.current_block_count -|= 1; // Saturating subtract
+            self.stats.pool_capacity -|= chunk.size;
+            chunk.release(self.device, self.dispatch, self.host_allocator);
+        } else {
+            // Return to free list
+            chunk.free(
+                alloc.offset,
+                alloc.size,
+                self.host_allocator,
+                self.config.enable_defrag_on_free,
+            );
 
-                    self.updateFreeListStats();
-                }
-
-                self.updateStatsOnFree(alloc.size, alloc.usage);
-            }
+            self.updateFreeListStats();
         }
+
+        self.updateStatsOnFree(alloc.size, alloc.usage);
+    }
+
+    /// The chunk a live suballocation came from, or null if it is not live
+    fn findChunk(self: *Self, alloc: Suballocation) ?*MemoryChunk {
+        if (alloc.memory_type_index >= self.pools.len) return null;
+        const pool = if (self.pools[alloc.memory_type_index]) |*pool| pool else return null;
+        if (alloc.chunk_index >= pool.chunks.items.len) return null;
+
+        const chunk = &pool.chunks.items[alloc.chunk_index];
+        if (chunk.is_freed or
+            chunk.generation != alloc.chunk_generation or
+            chunk.memory != alloc.memory or
+            chunk.is_dedicated != alloc.is_dedicated) return null;
+        if (!chunk.is_dedicated and !chunk.isAllocated(alloc.offset, alloc.size)) return null;
+        return chunk;
     }
 
     /// Update statistics on allocation
@@ -1427,4 +1465,135 @@ test "ENG-8108 pooled compact keeps live suballocations valid" {
     try std.testing.expectEqual(@as(u64, 0), stats.current_block_count);
     try std.testing.expectEqual(@as(u64, 0), stats.free_list_bytes);
     try std.testing.expectEqual(@as(u32, 0), allocator.getFragmentationInfo(0).?.free_region_count);
+}
+
+test "ENG-8108 pooled stale or repeated free is ignored" {
+    const log_level = std.testing.log_level;
+    defer std.testing.log_level = log_level;
+    std.testing.log_level = .err; // Each ignored free logs a warning.
+    // The new block gets another handle, or the old one again.
+    for ([_]bool{ false, true }) |reuse_handles| {
+        // The slot of the dedicated block goes to a pool chunk, or to another
+        // dedicated block.
+        for ([_]u64{ 256, 4096 }) |size| {
+            fake.reset(.{ .reuse_memory_handles = reuse_handles });
+            var allocator = testAllocator(host_only);
+            defer allocator.deinit();
+            const old = try allocator.allocate(request(4096), .cpu_to_gpu);
+            allocator.free(old);
+            const live = try allocator.allocate(request(size), .cpu_to_gpu);
+            try std.testing.expectEqual(old.chunk_index, live.chunk_index);
+
+            const before = allocator.getStats();
+            allocator.free(old);
+            try std.testing.expectEqual(@as(i32, 1), fake.state.memory_live);
+            try std.testing.expectEqual(before, allocator.getStats());
+            allocator.free(live);
+            try std.testing.expectEqual(@as(u64, 0), allocator.getStats().current_allocated);
+        }
+    }
+
+    // With and without coalescing, and with a live neighbour or none.
+    for ([_]bool{ true, false }) |coalesce| {
+        for ([_]bool{ true, false }) |keep_neighbour| {
+            fake.reset(.{});
+            var allocator = testAllocator(host_only);
+            defer allocator.deinit();
+            allocator.config.enable_defrag_on_free = coalesce;
+            const twice = try allocator.allocate(request(256), .cpu_to_gpu);
+            const neighbour = try allocator.allocate(request(256), .cpu_to_gpu);
+            if (!keep_neighbour) allocator.free(neighbour);
+            allocator.free(twice);
+            const before = allocator.getStats();
+            allocator.free(twice);
+            try std.testing.expectEqual(before, allocator.getStats());
+            const a = try allocator.allocate(request(256), .cpu_to_gpu);
+            const b = try allocator.allocate(request(256), .cpu_to_gpu);
+            try std.testing.expect(a.memory != b.memory or a.offset != b.offset);
+        }
+    }
+}
+
+test "ENG-8108 pooled alignment padding stays available" {
+    // The aligned allocation leaves space behind it, or ends with the chunk
+    // (which holds 1024 bytes).
+    for ([_]u64{ 256, 512 }) |size| {
+        fake.reset(.{});
+        var allocator = testAllocator(host_only);
+        defer allocator.deinit();
+        allocator.config.min_allocation_size = 1;
+        const first = try allocator.allocate(.{ .size = 460, .alignment = 4, .memory_type_bits = 1 }, .cpu_to_gpu);
+        const second = try allocator.allocate(.{ .size = size, .alignment = 256, .memory_type_bits = 1 }, .cpu_to_gpu);
+        try std.testing.expectEqual(@as(u64, 512), second.offset);
+        try std.testing.expectEqual(1024 - 460 - size, allocator.getStats().free_list_bytes);
+        // The padding is 52 bytes.
+        const padding = try allocator.allocate(.{ .size = 52, .alignment = 4, .memory_type_bits = 1 }, .cpu_to_gpu);
+        try std.testing.expectEqual(@as(u64, 460), padding.offset);
+
+        for ([_]Suballocation{ first, second, padding }) |allocation| allocator.free(allocation);
+        try std.testing.expectEqual(@as(u64, 1024), allocator.getStats().free_list_bytes);
+        try std.testing.expectEqual(@as(u64, 1), allocator.getStats().free_region_count);
+    }
+}
+
+test "ENG-8108 pooled random use never overlaps and loses no memory" {
+    const log_level = std.testing.log_level;
+    defer std.testing.log_level = log_level;
+    std.testing.log_level = .err; // Each ignored free logs a warning.
+    const Live = std.ArrayListUnmanaged(Suballocation);
+    for (0..60) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        fake.reset(.{ .reuse_memory_handles = true });
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        var allocator = testAllocator(host_only);
+        defer allocator.deinit();
+        allocator.config.min_allocation_size = 1;
+        allocator.config.enable_defrag_on_free = random.boolean();
+        var live: Live = .empty;
+        defer live.deinit(std.testing.allocator);
+        var live_bytes: u64 = 0;
+        for (0..300) |_| {
+            switch (random.uintLessThan(u8, 20)) {
+                0...10 => {
+                    const size = random.intRangeAtMost(u64, 1, if (random.uintLessThan(u8, 10) == 0) 4096 else 500);
+                    const alignment = @as(u64, 1) << random.uintLessThan(u6, 10);
+                    const new = try allocator.allocate(.{ .size = size, .alignment = alignment, .memory_type_bits = 1 }, .cpu_to_gpu);
+                    try std.testing.expectEqual(@as(u64, 0), new.offset % alignment);
+                    try std.testing.expect(new.offset + new.size <= fake.memorySize(new.memory));
+                    for (live.items) |old| {
+                        if (old.memory != new.memory) continue;
+                        try std.testing.expect(new.offset + new.size <= old.offset or old.offset + old.size <= new.offset);
+                    }
+                    try live.append(std.testing.allocator, new);
+                    live_bytes += new.size;
+                },
+                11...17 => if (live.items.len > 0) {
+                    const old = live.swapRemove(random.uintLessThan(usize, live.items.len));
+                    live_bytes -= old.size;
+                    allocator.free(old);
+                    allocator.free(old);
+                },
+                18 => allocator.compact(),
+                else => _ = allocator.defragment(),
+            }
+            for (live.items) |old| try std.testing.expect(fake.memorySize(old.memory) > 0);
+            const stats = allocator.getStats();
+            try std.testing.expectEqual(live_bytes, stats.current_allocated);
+            // Dedicated blocks may be larger than their allocation.
+            var dedicated_bytes: u64 = 0;
+            var dedicated_capacity: u64 = 0;
+            for (live.items) |old| {
+                if (!old.is_dedicated) continue;
+                dedicated_bytes += old.size;
+                dedicated_capacity += fake.memorySize(old.memory);
+            }
+            const pooled_bytes = live_bytes - dedicated_bytes;
+            try std.testing.expectEqual(stats.pool_capacity - dedicated_capacity, pooled_bytes + stats.free_list_bytes);
+        }
+        for (live.items) |old| allocator.free(old);
+        allocator.compact();
+        try std.testing.expectEqual(@as(u64, 0), allocator.getStats().pool_capacity);
+        try std.testing.expectEqual(@as(i32, 0), fake.state.memory_live);
+    }
 }

@@ -35,6 +35,7 @@
 //! ```
 
 const std = @import("std");
+const sleepMs = @import("../util/sleep.zig").sleepMs;
 
 /// Zig 0.16.0 compat: monotonic timestamp (ns)
 fn nanoTimestamp() i128 {
@@ -905,7 +906,9 @@ pub const MemoryBudgetMonitor = struct {
     callback: ?MemoryStatusCallback = null,
     callback_user_data: ?*anyopaque = null,
     last_status: ?MemoryStatus = null,
-    last_poll_time: std.atomic.Value(i128) = std.atomic.Value(i128).init(0),
+    /// Monotonic time in nanoseconds. 64 bits, because not every target and
+    /// compiler backend has 128-bit atomics.
+    last_poll_time: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
     polling_thread: ?std.Thread = null,
     stop_polling: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
@@ -1008,9 +1011,9 @@ pub const MemoryBudgetMonitor = struct {
     ///
     /// Returns true if a check was performed, false if skipped
     pub fn poll(self: *Self) bool {
-        const now = nanoTimestamp();
+        const now: i64 = @intCast(nanoTimestamp());
         const last_time = self.last_poll_time.load(.acquire);
-        const elapsed_ns = now - last_time;
+        const elapsed_ns = @as(i128, now) - last_time;
         const interval_ns = @as(i128, self.poll_interval_ms) * 1_000_000;
 
         if (elapsed_ns < interval_ns) {
@@ -1074,14 +1077,7 @@ pub const MemoryBudgetMonitor = struct {
     fn pollingThreadFn(self: *Self) void {
         while (!self.stop_polling.load(.acquire)) {
             _ = self.poll();
-            {
-                const ns = self.poll_interval_ms * 1_000_000;
-                const ts = std.c.timespec{
-                    .sec = @intCast(@divFloor(ns, std.time.ns_per_s)),
-                    .nsec = @intCast(@rem(ns, std.time.ns_per_s)),
-                };
-                _ = std.c.nanosleep(&ts, null);
-            }
+            sleepMs(self.poll_interval_ms);
         }
     }
 
@@ -1725,3 +1721,15 @@ test "unsupported cooperative matrices never call optional driver dispatch" {
     try std.testing.expectEqual(@as(usize, 0), caps.configurations.len);
     try std.testing.expectEqual(@as(usize, 0), Stub.enumerations);
 }
+
+test "ENG-8108 polling thread starts and stops" {
+    fake.reset(.{});
+    var ctx = fake.bufferContext(std.testing.allocator, fake.memoryProperties(&.{.{ .device_local = true }}));
+    var monitor = MemoryBudgetMonitor.initPolling(&ctx, .{ .poll_interval_ms = 1 });
+    try monitor.startPolling();
+    while (monitor.total_checks.load(.monotonic) < 2) std.atomic.spinLoopHint();
+    monitor.stopPolling();
+    try std.testing.expectEqual(@as(?std.Thread, null), monitor.polling_thread);
+}
+
+const fake = @import("../testing/fake_driver.zig");

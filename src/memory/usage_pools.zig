@@ -17,6 +17,7 @@
 const std = @import("std");
 const types = @import("../vk/types.zig");
 const mem_alloc = @import("../util/allocator.zig");
+const alignUpChecked = mem_alloc.Alignment.alignUpChecked;
 const Context = @import("../compute/context.zig").Context;
 
 /// Usage pattern hint for pool selection
@@ -75,12 +76,20 @@ pub const RingBufferPool = struct {
     /// Persistent mapping
     mapped_ptr: ?[*]u8 = null,
 
+    const ring_usage: types.BufferUsageFlags = .{
+        .uniform_buffer = true,
+        .storage_buffer = true,
+        .transfer_src = true,
+    };
+
     const FrameEnd = struct {
         frame: u64,
         offset: u64,
         used: u64,
     };
 
+    /// `alignment` is raised to what the device needs to bind an allocation as
+    /// a uniform or storage buffer.
     pub fn init(
         allocator: std.mem.Allocator,
         ctx: *Context,
@@ -91,7 +100,7 @@ pub const RingBufferPool = struct {
             .allocator = allocator,
             .ctx = ctx,
             .total_size = size,
-            .alignment = alignment,
+            .alignment = @max(alignment, offsetAlignment(ctx, ring_usage)),
             .frame_ends = .empty,
         };
 
@@ -115,11 +124,7 @@ pub const RingBufferPool = struct {
     }
 
     fn createBuffer(self: *Self) !void {
-        const backing = try createBackingBuffer(self.ctx, self.total_size, .{
-            .uniform_buffer = true,
-            .storage_buffer = true,
-            .transfer_src = true,
-        }, .{ .host_visible = true, .host_coherent = true });
+        const backing = try createBackingBuffer(self.ctx, self.total_size, ring_usage, .{ .host_visible = true, .host_coherent = true });
         self.buffer = backing.buffer;
         self.buffer_memory = backing.memory;
         self.mapped_ptr = backing.mapped_ptr;
@@ -127,7 +132,7 @@ pub const RingBufferPool = struct {
 
     /// Allocate from the ring buffer
     pub fn allocate(self: *Self, size: u64) !RingAllocation {
-        const aligned_size = alignUp(size, self.alignment);
+        const aligned_size = alignUpChecked(size, self.alignment) orelse return error.RingBufferFull;
 
         // Check if we need to wait for old frames
         try self.recycleOldFrames();
@@ -229,6 +234,9 @@ pub const BlockPool = struct {
     /// Block configuration
     block_size: u64,
     block_count: u32,
+    /// Distance between blocks: block_size, rounded up so that each block can be
+    /// bound at its offset
+    block_stride: u64,
 
     /// Block tracking
     blocks: std.ArrayListUnmanaged(Block),
@@ -248,29 +256,25 @@ pub const BlockPool = struct {
         usage: types.BufferUsageFlags,
         host_visible: bool,
     ) !Self {
+        const block_stride = alignUpChecked(block_size, offsetAlignment(ctx, usage)) orelse return error.OutOfHostMemory;
+        const total_size = std.math.mul(u64, block_count, block_stride) catch return error.OutOfHostMemory;
         var self = Self{
             .allocator = allocator,
             .ctx = ctx,
             .block_size = block_size,
             .block_count = block_count,
+            .block_stride = block_stride,
             .blocks = .empty,
             .free_list = .empty,
         };
 
-        // Validate total size doesn't overflow before allocation
-        const total_size = std.math.mul(u64, block_count, block_size) catch {
-            std.log.err("BlockPool: block_count ({d}) * block_size ({d}) overflows u64", .{ block_count, block_size });
-            return error.OutOfHostMemory;
-        };
-        _ = total_size; // Used by createBuffer internally
-
-        try self.createBuffer(usage, host_visible);
+        try self.createBuffer(total_size, usage, host_visible);
         errdefer self.deinit();
 
         // Initialize blocks - safe because we validated no overflow above
         for (0..block_count) |i| {
             try self.blocks.append(allocator, .{
-                .offset = @as(u64, @intCast(i)) * block_size,
+                .offset = @as(u64, @intCast(i)) * block_stride,
                 .size = block_size,
                 .in_use = false,
             });
@@ -296,8 +300,7 @@ pub const BlockPool = struct {
         }
     }
 
-    fn createBuffer(self: *Self, usage: types.BufferUsageFlags, host_visible: bool) !void {
-        const total_size = self.block_size * @as(u64, self.block_count);
+    fn createBuffer(self: *Self, total_size: u64, usage: types.BufferUsageFlags, host_visible: bool) !void {
         const properties: types.MemoryPropertyFlags = if (host_visible)
             .{ .host_visible = true, .host_coherent = true }
         else
@@ -420,15 +423,16 @@ pub const LinearPool = struct {
         self.mapped_ptr = backing.mapped_ptr;
     }
 
-    /// Allocate from linear pool
+    /// Allocate from linear pool. `alignment` must cover the device's offset
+    /// alignment for the way the allocation will be bound.
     pub fn allocate(self: *Self, size: u64, alignment: u64) !struct {
         buffer: types.Buffer,
         offset: u64,
         size: u64,
         ptr: ?*anyopaque,
     } {
-        const aligned_offset = alignUp(self.current_offset, alignment);
-        const end_offset = aligned_offset + size;
+        const aligned_offset = alignUpChecked(self.current_offset, alignment) orelse return error.PoolExhausted;
+        const end_offset = std.math.add(u64, aligned_offset, size) catch return error.PoolExhausted;
 
         if (end_offset > self.total_size) {
             return error.PoolExhausted;
@@ -465,6 +469,9 @@ pub const LinearPool = struct {
 };
 
 /// Unified pool manager with pattern-based allocation
+///
+/// Pointers to pools stay valid until `deinit`, as long as the manager itself
+/// is not moved or copied.
 pub const PoolManager = struct {
     const Self = @This();
 
@@ -475,7 +482,8 @@ pub const PoolManager = struct {
     streaming_pool: ?RingBufferPool = null,
     scratch_pool: ?LinearPool = null,
     staging_pool: ?RingBufferPool = null,
-    block_pools: std.ArrayListUnmanaged(BlockPool),
+    /// Allocated one by one, because callers keep pointers to them
+    block_pools: std.ArrayListUnmanaged(*BlockPool),
 
     /// Configuration
     default_streaming_size: u64 = 64 * 1024 * 1024, // 64MB
@@ -495,8 +503,9 @@ pub const PoolManager = struct {
         if (self.scratch_pool) |*pool| pool.deinit();
         if (self.staging_pool) |*pool| pool.deinit();
 
-        for (self.block_pools.items) |*pool| {
+        for (self.block_pools.items) |pool| {
             pool.deinit();
+            self.allocator.destroy(pool);
         }
         self.block_pools.deinit(self.allocator);
     }
@@ -533,7 +542,7 @@ pub const PoolManager = struct {
                 self.allocator,
                 self.ctx,
                 self.default_staging_size,
-                16, // Minimal alignment for staging
+                16, // Raised to the device's offset alignments by init
             );
         }
         return &self.staging_pool.?;
@@ -547,7 +556,9 @@ pub const PoolManager = struct {
         usage: types.BufferUsageFlags,
         host_visible: bool,
     ) !u32 {
-        var pool = try BlockPool.init(
+        const pool = try self.allocator.create(BlockPool);
+        errdefer self.allocator.destroy(pool);
+        pool.* = try BlockPool.init(
             self.allocator,
             self.ctx,
             block_size,
@@ -563,7 +574,7 @@ pub const PoolManager = struct {
     /// Get a block pool by index
     pub fn getBlockPool(self: *Self, index: u32) ?*BlockPool {
         if (index < self.block_pools.items.len) {
-            return &self.block_pools.items[index];
+            return self.block_pools.items[index];
         }
         return null;
     }
@@ -602,8 +613,15 @@ pub const PoolManager = struct {
 };
 
 // Helper functions
-fn alignUp(value: u64, alignment: u64) u64 {
-    return (value + alignment - 1) & ~(alignment - 1);
+
+/// The alignment an offset needs so that a descriptor of any type in `usage`
+/// can point at it. Vulkan reports powers of two, so the largest one covers all.
+fn offsetAlignment(ctx: *const Context, usage: types.BufferUsageFlags) u64 {
+    const limits = &ctx.device_properties.limits;
+    var alignment: u64 = 1;
+    if (usage.storage_buffer) alignment = @max(alignment, limits.min_storage_buffer_offset_alignment);
+    if (usage.uniform_buffer) alignment = @max(alignment, limits.min_uniform_buffer_offset_alignment);
+    return alignment;
 }
 
 const BackingBuffer = struct {
@@ -662,12 +680,6 @@ test "LinearPool basic" {
     _ = RingBufferPool;
     _ = BlockPool;
     _ = PoolManager;
-}
-
-test "alignUp" {
-    try std.testing.expectEqual(@as(u64, 256), alignUp(200, 256));
-    try std.testing.expectEqual(@as(u64, 256), alignUp(256, 256));
-    try std.testing.expectEqual(@as(u64, 512), alignUp(257, 256));
 }
 
 const fake = @import("../testing/fake_driver.zig");
@@ -783,4 +795,105 @@ test "ENG-8108 block and linear pools allocate, free and reset" {
     manager.deinit();
     try std.testing.expectEqual(@as(i32, 0), fake.state.memory_live);
     try std.testing.expectEqual(@as(i32, 0), fake.state.buffers_live);
+}
+
+test "ENG-8108 block pool pointers survive creating more pools" {
+    fake.reset(.{});
+    var ctx = fake.bufferContext(std.testing.allocator, host_and_device);
+    var manager = PoolManager.init(std.testing.allocator, &ctx);
+    defer manager.deinit();
+    const index = try manager.createBlockPool(256, 2, .{ .storage_buffer = true }, true);
+    const pool = manager.getBlockPool(index).?;
+    for (0..40) |_| _ = try manager.createBlockPool(256, 2, .{ .storage_buffer = true }, true);
+    try std.testing.expectEqual(pool, manager.getBlockPool(index).?);
+}
+
+test "ENG-8108 pool offsets meet the device's buffer offset alignments" {
+    fake.reset(.{});
+    var ctx = fake.bufferContext(std.testing.allocator, host_and_device);
+    ctx.device_properties.limits.min_storage_buffer_offset_alignment = 64;
+    ctx.device_properties.limits.min_uniform_buffer_offset_alignment = 512;
+    var manager = PoolManager.init(std.testing.allocator, &ctx);
+    defer manager.deinit();
+    for ([_]*RingBufferPool{ try manager.getStagingPool(), try manager.getStreamingPool() }) |ring| {
+        _ = try ring.allocate(100);
+        try std.testing.expectEqual(@as(u64, 512), (try ring.allocate(100)).offset);
+    }
+
+    // Blocks keep the size the caller asked for; only their distance grows.
+    const cases = [_]struct { usage: types.BufferUsageFlags, distance: u64 }{
+        .{ .usage = .{ .storage_buffer = true }, .distance = 128 },
+        .{ .usage = .{ .uniform_buffer = true }, .distance = 512 },
+        .{ .usage = .{ .transfer_src = true }, .distance = 100 },
+    };
+    for (cases) |case| {
+        var pool = try BlockPool.init(std.testing.allocator, &ctx, 100, 2, case.usage, true);
+        defer pool.deinit();
+        try std.testing.expectEqual(case.distance, pool.blocks.items[1].offset);
+        try std.testing.expectEqual(@as(u64, 100), pool.blocks.items[1].size);
+        try std.testing.expectEqual(@as(u64, 100), pool.getStats().block_size);
+    }
+}
+
+test "ENG-8108 sizes near the integer limit are an error" {
+    fake.reset(.{});
+    var ctx = fake.bufferContext(std.testing.allocator, host_and_device);
+    const huge = std.math.maxInt(u64);
+
+    var linear = try LinearPool.init(std.testing.allocator, &ctx, 1024);
+    defer linear.deinit();
+    _ = try linear.allocate(100, 16);
+    try std.testing.expectError(error.PoolExhausted, linear.allocate(huge, 16));
+    try std.testing.expectError(error.PoolExhausted, linear.allocate(16, 1 << 63));
+    try std.testing.expectError(error.PoolExhausted, linear.allocate(huge, 1 << 63));
+    try std.testing.expectEqual(@as(u64, 100), linear.getStats().used_size);
+
+    var ring = try RingBufferPool.init(std.testing.allocator, &ctx, 1024, 256);
+    defer ring.deinit();
+    _ = try ring.allocate(100);
+    for ([_]u64{ huge, huge - 255 }) |size| try std.testing.expectError(error.RingBufferFull, ring.allocate(size));
+    try std.testing.expectEqual(@as(u64, 256), ring.getStats().used_size);
+
+    try std.testing.expectError(error.OutOfHostMemory, BlockPool.init(std.testing.allocator, &ctx, huge, 1, .{ .storage_buffer = true }, true));
+}
+
+test "ENG-8108 random ring buffer allocations never overlap memory in use" {
+    var ctx = fake.bufferContext(std.testing.allocator, host_and_device);
+    for (0..200) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        fake.reset(.{});
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        const alignment = @as(u64, 16) << random.uintLessThan(u6, 4);
+        const total = random.intRangeAtMost(u64, 128, 1024);
+        var pool = try RingBufferPool.init(std.testing.allocator, &ctx, total, alignment);
+        defer pool.deinit();
+
+        var in_use: std.ArrayListUnmanaged(RingAllocation) = .empty;
+        defer in_use.deinit(std.testing.allocator);
+        for (0..200) |_| {
+            if (random.uintLessThan(u8, 4) == 0) {
+                try pool.endFrame();
+                var i = in_use.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    if (in_use.items[i].frame + 2 <= pool.current_frame) _ = in_use.swapRemove(i);
+                }
+                continue;
+            }
+            const size = random.intRangeAtMost(u64, 1, total / 2);
+            const new = pool.allocate(size) catch |e| {
+                try std.testing.expectEqual(error.RingBufferFull, e);
+                // An empty ring takes anything that fits.
+                if (in_use.items.len == 0) try std.testing.expect(mem_alloc.Alignment.alignUp(size, alignment) > total);
+                continue;
+            };
+            try std.testing.expectEqual(@as(u64, 0), new.offset % alignment);
+            try std.testing.expect(new.offset + new.size <= total);
+            for (in_use.items) |old| {
+                try std.testing.expect(new.offset + new.size <= old.offset or old.offset + old.size <= new.offset);
+            }
+            try in_use.append(std.testing.allocator, new);
+        }
+    }
 }

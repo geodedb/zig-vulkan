@@ -23,7 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `PooledAllocator` and `PooledBuffer` compile on Zig 0.16. Readback memory falls back to uncached coherent memory, a failed `vkMapMemory` is returned as an error, freed blocks are not freed again, and `compact` no longer invalidates live suballocations (ENG-8108).
 - The usage pools (`RingBufferPool`, `BlockPool`, `LinearPool`, `PoolManager`) compile on Zig 0.16. They return `MemoryMapFailed` instead of an unmapped pool and release everything when creation fails. `RingBufferPool` no longer hands out memory that is still in use (ENG-8108).
 - `Context.init` destroys the debug messenger when a later step fails (ENG-8108).
-- Timing, compiler detection and the benchmark program compile for Windows (ENG-8108).
+- Timing, compiler detection, sleeping (`retry`, `DeviceLostHandler`, `MemoryBudgetMonitor`) and the benchmark program compile for Windows, and so do all tests. CI compiles them for Windows and macOS with the new `test-compile` step (ENG-8108).
+- `MemoryBudgetMonitor.poll` and `startPolling` compile in Debug builds on x86_64, where 128-bit atomics are not available (ENG-8108).
+- `Buffer.read` and `readSlice` invalidate, and `write` and `writeSlice` flush, when the memory is not coherent, so reads no longer return stale data. `flush` and `invalidate` round their range to `nonCoherentAtomSize`. Code that uses `getMappedPtr` still has to call them itself (ENG-8108).
+- `PooledAllocator.free` ignores an allocation that was already freed, instead of releasing memory that belongs to another one. Alignment padding stays available for allocation (ENG-8108).
+- `PoolManager.getBlockPool` pointers stay valid when more pools are created. `PoolManager.block_pools` now holds pointers (ENG-8108).
+- `RingBufferPool` and `BlockPool` offsets meet the device's storage and uniform buffer offset alignments. Sizes near the integer limit return an error in all usage pools (ENG-8108).
+- Instances enable `VK_KHR_get_physical_device_properties2` wherever it is offered, because `VK_KHR_portability_subset` depends on it (ENG-8108).
 - `DescriptorSetLayout` copies its bindings instead of keeping the caller's slice (ENG-8108).
 - `version` and `version_string` match the package version again (ENG-8108).
 

@@ -37,6 +37,7 @@ fn getIo() std.Io {
 }
 const builtin = @import("builtin");
 const err = @import("../vk/error.zig");
+const sleepMs = @import("sleep.zig").sleepMs;
 
 /// Error severity levels
 pub const ErrorSeverity = enum {
@@ -202,12 +203,7 @@ pub fn retry(
                 break :blk delay + @as(u64, prng.random().intRangeAtMost(u32, 0, @as(u32, @intCast(jitter_range))));
             } else delay;
 
-            const sleep_ns = actual_delay * std.time.ns_per_ms;
-            const ts = std.c.timespec{
-                .sec = @intCast(@divFloor(sleep_ns, std.time.ns_per_s)),
-                .nsec = @intCast(@rem(sleep_ns, std.time.ns_per_s)),
-            };
-            _ = std.c.nanosleep(&ts, null);
+            sleepMs(actual_delay);
 
             // Exponential backoff
             delay = @min(
@@ -633,12 +629,7 @@ pub const DeviceLostHandler = struct {
 
             // Wait before retrying
             if (attempt + 1 < self.config.max_recreation_attempts) {
-                const sleep_ns = self.config.recreation_delay_ms * std.time.ns_per_ms;
-                const ts = std.c.timespec{
-                    .sec = @intCast(@divFloor(sleep_ns, std.time.ns_per_s)),
-                    .nsec = @intCast(@rem(sleep_ns, std.time.ns_per_s)),
-                };
-                _ = std.c.nanosleep(&ts, null);
+                sleepMs(self.config.recreation_delay_ms);
             }
         }
 
@@ -1300,4 +1291,19 @@ test "ScopeGuard dismiss prevents cleanup" {
 
     // Cleanup should NOT have been called
     try std.testing.expectEqual(@as(u32, 0), Tracker.cleanup_count);
+}
+
+test "ENG-8108 retry waits between attempts" {
+    const Operation = struct {
+        var calls: u32 = 0;
+        fn run() err.Error!u32 {
+            calls += 1;
+            return if (calls < 3) err.Error.Timeout else calls;
+        }
+    };
+    Operation.calls = 0;
+    const start = nanoTimestamp();
+    try std.testing.expectEqual(@as(u32, 3), try retry(u32, .{ .base_delay_ms = 5, .add_jitter = false }, Operation.run));
+    // 5 ms, then 10 ms; allow for a coarse timer.
+    try std.testing.expect(nanoTimestamp() - start >= 10 * std.time.ns_per_ms);
 }

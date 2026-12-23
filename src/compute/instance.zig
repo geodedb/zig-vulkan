@@ -48,17 +48,18 @@ pub fn create(
     defer extensions.deinit(allocator);
     extensions.appendSlice(allocator, request.extensions) catch return err.Error.OutOfHostMemory;
 
+    const offered = try global.enumerateInstanceExtensionProperties(allocator, null);
+    defer allocator.free(offered);
+    // createDevice enables VK_KHR_portability_subset wherever a device offers it,
+    // and that depends on this extension on a Vulkan 1.0 instance.
+    if (hasExtension(offered, physical_device_properties2) and !isRequested(request.extensions, physical_device_properties2)) {
+        extensions.append(allocator, physical_device_properties2) catch return err.Error.OutOfHostMemory;
+    }
     var flags: u32 = 0;
-    if (request.portability) {
-        const offered = try global.enumerateInstanceExtensionProperties(allocator, null);
-        defer allocator.free(offered);
-        if (hasExtension(offered, portability_enumeration)) {
+    if (request.portability and hasExtension(offered, portability_enumeration)) {
+        flags |= enumerate_portability_bit;
+        if (!isRequested(request.extensions, portability_enumeration)) {
             extensions.append(allocator, portability_enumeration) catch return err.Error.OutOfHostMemory;
-            flags |= enumerate_portability_bit;
-        }
-        // VK_KHR_portability_subset depends on this on a Vulkan 1.0 instance.
-        if (hasExtension(offered, physical_device_properties2)) {
-            extensions.append(allocator, physical_device_properties2) catch return err.Error.OutOfHostMemory;
         }
     }
 
@@ -117,6 +118,13 @@ pub fn createDevice(
 fn hasExtension(offered: []const types.ExtensionProperties, name: []const u8) bool {
     for (offered) |*extension| {
         if (std.mem.eql(u8, extension.getName(), name)) return true;
+    }
+    return false;
+}
+
+fn isRequested(extensions: []const [*:0]const u8, name: []const u8) bool {
+    for (extensions) |extension| {
+        if (std.mem.eql(u8, std.mem.span(extension), name)) return true;
     }
     return false;
 }
@@ -182,5 +190,22 @@ test "ENG-8108 portability enumeration is not requested when absent or not wante
     // Other platforms keep hiding non-conformant drivers.
     try createWithExtensions(&.{"VK_KHR_portability_enumeration"}, false);
     try std.testing.expectEqual(@as(u32, 0), fake.state.instance_flags);
+    try std.testing.expectEqual(@as(usize, 1), fake.state.enabled_instance_extensions.count);
+}
+
+test "ENG-8108 every instance meets the dependency of portability_subset" {
+    // createDevice enables the subset wherever a device offers it, not only on
+    // Apple platforms, and it depends on this extension on Vulkan 1.0.
+    try createWithExtensions(&.{"VK_KHR_get_physical_device_properties2"}, false);
+    try std.testing.expect(fake.state.enabled_instance_extensions.contains("VK_KHR_get_physical_device_properties2"));
+
+    // Not twice when the caller asks for it as well.
+    fake.reset(.{ .instance_extensions = &.{"VK_KHR_get_physical_device_properties2"} });
+    const base = fake.baseLoader();
+    const instance = try create(std.testing.allocator, base, try loader.GlobalDispatch.load(base), .{
+        .app_info = &.{},
+        .extensions = &.{"VK_KHR_get_physical_device_properties2"},
+    });
+    instance.dispatch.destroyInstance(instance.handle);
     try std.testing.expectEqual(@as(usize, 1), fake.state.enabled_instance_extensions.count);
 }

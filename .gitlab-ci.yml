@@ -202,6 +202,21 @@ build-examples:
     - zig build examples
   needs: []
 
+# ENG-8108: there are no Windows or macOS runners, so at least compile the
+# library, tools and tests for them.
+build-cross:
+  stage: build
+  image: debian:bookworm-slim
+  parallel:
+    matrix:
+      - ZIG_TARGET: ["x86_64-windows-gnu", "aarch64-macos"]
+  before_script:
+    - *install-zig
+  script:
+    - zig build -Dtarget="${ZIG_TARGET}" --summary all
+    - zig build test-compile -Dtarget="${ZIG_TARGET}" --summary all
+  needs: []
+
 # Coverage-guided fuzz testing.
 # Runs with a 60-second timeout so the job always terminates.
 fuzz:

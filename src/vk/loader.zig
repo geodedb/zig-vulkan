@@ -27,27 +27,32 @@ const types = @import("types.zig");
 const windows_load_flags: u32 = 0x1000;
 
 // Use platform-specific dynamic loading (std.DynLib has issues with function pointer calls)
-const c = if (builtin.os.tag == .windows) struct {
+const c = if (builtin.os.tag == .windows) WindowsLibrary(struct {
     pub extern "kernel32" fn LoadLibraryExA(lpLibFileName: [*:0]const u8, hFile: ?*anyopaque, dwFlags: u32) callconv(.winapi) ?*anyopaque;
     pub extern "kernel32" fn FreeLibrary(hLibModule: *anyopaque) callconv(.winapi) c_int;
     pub extern "kernel32" fn GetProcAddress(hModule: *anyopaque, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
-
-    pub inline fn dlopen(path: [*:0]const u8, _: c_int) ?*anyopaque {
-        return LoadLibraryExA(path, null, windows_load_flags);
-    }
-    pub inline fn dlclose(handle: *anyopaque) c_int {
-        return FreeLibrary(handle);
-    }
-    pub inline fn dlsym(handle: *anyopaque, symbol: [*:0]const u8) ?*anyopaque {
-        return GetProcAddress(handle, symbol);
-    }
-    pub const RTLD_NOW: c_int = 0; // Unused on Windows
-} else struct {
+}) else struct {
     pub extern "c" fn dlopen(path: [*:0]const u8, mode: c_int) ?*anyopaque;
     pub extern "c" fn dlclose(handle: *anyopaque) c_int;
     pub extern "c" fn dlsym(handle: *anyopaque, symbol: [*:0]const u8) ?*anyopaque;
     pub const RTLD_NOW: c_int = 2;
 };
+
+/// The dl* functions on top of `kernel32`, which tests replace to see the calls.
+fn WindowsLibrary(comptime kernel32: type) type {
+    return struct {
+        pub inline fn dlopen(path: [*:0]const u8, _: c_int) ?*anyopaque {
+            return kernel32.LoadLibraryExA(path, null, windows_load_flags);
+        }
+        pub inline fn dlclose(handle: *anyopaque) c_int {
+            return kernel32.FreeLibrary(handle);
+        }
+        pub inline fn dlsym(handle: *anyopaque, symbol: [*:0]const u8) ?*anyopaque {
+            return kernel32.GetProcAddress(handle, symbol);
+        }
+        pub const RTLD_NOW: c_int = 0; // Unused on Windows
+    };
+}
 
 /// Errors that can occur during Vulkan loading
 pub const LoadError = error{
@@ -786,6 +791,22 @@ test "ENG-8108 Windows library search excludes the current directory and PATH" {
     const SYSTEM32 = 0x800;
     const DEFAULT_DIRS = 0x1000;
     const search_flags = APPLICATION_DIR | USER_DIRS | SYSTEM32 | DEFAULT_DIRS;
-    try std.testing.expect(windows_load_flags & search_flags != 0);
-    try std.testing.expect(windows_load_flags & (SYSTEM32 | DEFAULT_DIRS) != 0);
+
+    const Kernel32 = struct {
+        var flags: ?u32 = null;
+        // The legacy function always searches both.
+        pub fn LoadLibraryA(_: [*:0]const u8) ?*anyopaque {
+            flags = 0;
+            return null;
+        }
+        pub fn LoadLibraryExA(_: [*:0]const u8, _: ?*anyopaque, dwFlags: u32) ?*anyopaque {
+            flags = dwFlags;
+            return null;
+        }
+    };
+    Kernel32.flags = null;
+    const library = WindowsLibrary(Kernel32);
+    try std.testing.expectEqual(@as(?*anyopaque, null), library.dlopen("vulkan-1.dll", library.RTLD_NOW));
+    try std.testing.expect(Kernel32.flags.? & search_flags != 0);
+    try std.testing.expect(Kernel32.flags.? & (SYSTEM32 | DEFAULT_DIRS) != 0);
 }

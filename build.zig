@@ -273,6 +273,13 @@ pub fn build(b: *std.Build) void {
     const run_integration_tests = b.addRunArtifact(integration_tests);
     integration_test_step.dependOn(&run_integration_tests.step);
 
+    // Compiles the unit and integration tests without running them, so that
+    // targets other than the host can be checked with -Dtarget.
+    const test_compile_step = b.step("test-compile", "Compile all tests without running them");
+    for ([_]*std.Build.Step.Compile{ lib_tests, disabled_obs_tests, enabled_obs_tests, integration_tests }) |tests| {
+        test_compile_step.dependOn(&tests.step);
+    }
+
     // ==========================================================================
     // Benchmarks
     // ==========================================================================
