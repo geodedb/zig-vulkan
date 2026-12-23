@@ -59,10 +59,12 @@ pub fn build(b: *std.Build) void {
 
     // Get thread_pool dependency if enabled
     const tp_mod: ?*std.Build.Module = if (enable_tp) blk: {
-        const tp_dep = b.dependency("thread_pool", .{
+        // Lazy, so consumers that pass -Dthread_pool=false never fetch it. When
+        // it is null the build runner fetches the package and runs this again.
+        const tp_dep = b.lazyDependency("thread_pool", .{
             .target = target,
             .optimize = optimize,
-        });
+        }) orelse break :blk null;
         break :blk tp_dep.module("thread_pool");
     } else null;
 

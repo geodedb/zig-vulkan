@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.24] - 2026-12-22
+
+### Changed
+
+- `thread_pool` is a lazy dependency: builds with `-Dthread_pool=false` no longer fetch it. `zig build --fetch` on its own skips lazy packages; use `--fetch=all` to prepare an offline build (ENG-8108).
+
+### Fixed
+
+- Readback memory falls back to host-coherent memory on devices without a host-cached type (ENG-8108).
+- A failed `vkMapMemory` frees the memory and returns the error instead of an unmapped block (ENG-8108).
+- `Context.probe` reports an allocation failure in the queue family query through `probe_error` (ENG-8108).
+- The instance or device is destroyed when its function table cannot be loaded, also in `MultiDeviceContext` (ENG-8108).
+- On Apple platforms, instances enumerate portability drivers such as MoltenVK, and devices that offer `VK_KHR_portability_subset` have it enabled (ENG-8108).
+- `DescriptorSetLayout` copies its bindings instead of keeping the caller's slice (ENG-8108).
+- `version` and `version_string` match the package version again (ENG-8108).
+
+### Security
+
+- Windows no longer searches the current directory or `PATH` for `vulkan-1.dll` (ENG-8108).
+- macOS no longer searches the current directory for the Vulkan loader or MoltenVK (ENG-8108).
+
 ## [0.1.23] - 2026-12-21
 
 ### Changed

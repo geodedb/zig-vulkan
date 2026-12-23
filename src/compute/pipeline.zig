@@ -147,7 +147,10 @@ pub const DescriptorSetLayout = struct {
     handle: types.DescriptorSetLayout,
     device: types.Device,
     dispatch: loader.DeviceDispatch,
+    /// The bindings given to `init`, copied when `allocator` is set.
     bindings: []const DescriptorBinding,
+    /// Owns `bindings`; null when the layout was built without `init`.
+    allocator: ?std.mem.Allocator = null,
 
     const Self = @This();
 
@@ -227,6 +230,9 @@ pub const DescriptorSetLayout = struct {
             }) catch return err.Error.OutOfHostMemory;
         }
 
+        const owned_bindings = ctx.allocator.dupe(DescriptorBinding, bindings) catch return err.Error.OutOfHostMemory;
+        errdefer ctx.allocator.free(owned_bindings);
+
         const create_info = types.DescriptorSetLayoutCreateInfo{
             .binding_count = @intCast(vk_bindings.items.len),
             .p_bindings = vk_bindings.items.ptr,
@@ -240,13 +246,15 @@ pub const DescriptorSetLayout = struct {
             .handle = handle,
             .device = ctx.device,
             .dispatch = ctx.device_dispatch,
-            .bindings = bindings,
+            .bindings = owned_bindings,
+            .allocator = ctx.allocator,
         };
     }
 
     /// Destroy the layout
     pub fn deinit(self: *Self) void {
         self.dispatch.vkDestroyDescriptorSetLayout.?(self.device, self.handle, null);
+        if (self.allocator) |allocator| allocator.free(self.bindings);
         self.* = undefined;
     }
 };
@@ -1546,4 +1554,30 @@ test "DescriptorBinding defaults" {
         .descriptor_type = .storage_buffer,
     };
     try std.testing.expectEqual(@as(u32, 1), binding.count);
+}
+
+test "ENG-8108 descriptor set layout does not keep the caller's bindings slice" {
+    const fake = @import("../testing/fake_driver.zig");
+    fake.reset(.{});
+    var ctx: Context = undefined;
+    ctx.allocator = std.testing.allocator;
+    ctx.device = fake.fakeHandle(types.Device, 0x4000);
+    ctx.device_dispatch = fake.descriptorDispatch();
+    ctx.device_properties = std.mem.zeroes(types.PhysicalDeviceProperties);
+    ctx.device_properties.limits.max_per_stage_descriptor_storage_buffers = 16;
+
+    var bindings = [_]DescriptorBinding{
+        .{ .binding = 0, .descriptor_type = .storage_buffer },
+        .{ .binding = 1, .descriptor_type = .storage_buffer },
+    };
+    var layout = try DescriptorSetLayout.init(&ctx, &bindings);
+    defer layout.deinit();
+
+    // Stands in for the caller's stack frame being reused.
+    @memset(&bindings, .{ .binding = 99, .descriptor_type = .uniform_buffer });
+    try std.testing.expectEqual(@as(usize, 2), layout.bindings.len);
+    for (layout.bindings, 0..) |binding, i| {
+        try std.testing.expectEqual(@as(u32, @intCast(i)), binding.binding);
+        try std.testing.expectEqual(types.DescriptorType.storage_buffer, binding.descriptor_type);
+    }
 }

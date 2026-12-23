@@ -71,7 +71,7 @@
 //! | `.storage` | Device-local | GPU compute read/write |
 //! | `.uniform` | Host-visible | Constant data |
 //! | `.staging` | Host-visible | CPU to GPU uploads |
-//! | `.readback` | Host-cached | GPU to CPU downloads |
+//! | `.readback` | Host-cached if available | GPU to CPU downloads |
 //!
 //! ## Module Organization
 //!
@@ -469,10 +469,10 @@ pub const MockOperation = testing.MockOperation;
 pub const version = std.SemanticVersion{
     .major = 0,
     .minor = 1,
-    .patch = 20,
+    .patch = 24,
 };
 
-pub const version_string = "0.1.21";
+pub const version_string = "0.1.24";
 
 // =============================================================================
 // Tests
@@ -486,7 +486,10 @@ test {
 test "library version is valid" {
     try std.testing.expect(version.major == 0);
     try std.testing.expect(version.minor == 1);
-    try std.testing.expect(version.patch == 20);
+    try std.testing.expect(version.patch == 24);
+
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "{f}", .{version}), version_string);
 }
 
 test "isAvailable does not panic" {

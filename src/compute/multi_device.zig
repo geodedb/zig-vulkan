@@ -29,6 +29,7 @@ const std = @import("std");
 const types = @import("../vk/types.zig");
 const loader = @import("../vk/loader.zig");
 const err = @import("../vk/error.zig");
+const vk_instance = @import("instance.zig");
 const Context = @import("context.zig").Context;
 const DeviceInfo = @import("context.zig").DeviceInfo;
 const Options = @import("context.zig").Options;
@@ -221,7 +222,12 @@ pub const MultiDeviceContext = struct {
         // Load Vulkan
         var base = loader.BaseLoader.load() catch return err.Error.VulkanUnavailable;
         errdefer base.close();
+        return initWithLoader(allocator, options, base);
+    }
 
+    /// `init` with an already loaded library, so tests can supply a fake one.
+    /// On error the caller still owns `base`.
+    fn initWithLoader(allocator: std.mem.Allocator, options: Options, base: loader.BaseLoader) err.Error!Self {
         const global = loader.GlobalDispatch.load(base) catch return err.Error.FunctionNotFound;
 
         // Create instance
@@ -246,17 +252,13 @@ pub const MultiDeviceContext = struct {
             .api_version = options.min_api_version,
         };
 
-        const instance_info = types.InstanceCreateInfo{
-            .p_application_info = &app_info,
-            .enabled_layer_count = @intCast(layers.items.len),
-            .pp_enabled_layer_names = if (layers.items.len > 0) layers.items.ptr else null,
-            .enabled_extension_count = @intCast(extensions.items.len),
-            .pp_enabled_extension_names = if (extensions.items.len > 0) extensions.items.ptr else null,
-        };
-
-        const instance = try global.createInstance(&instance_info);
-
-        const inst_dispatch = loader.InstanceDispatch.load(base, instance) catch return err.Error.FunctionNotFound;
+        const created = try vk_instance.create(allocator, base, global, .{
+            .app_info = &app_info,
+            .layers = layers.items,
+            .extensions = extensions.items,
+        });
+        const instance = created.handle;
+        const inst_dispatch = created.dispatch;
         errdefer inst_dispatch.destroyInstance(instance);
 
         // Enumerate physical devices
@@ -502,4 +504,12 @@ test "DeviceCapabilities struct" {
     };
     try std.testing.expect(caps.compute);
     try std.testing.expect(caps.discrete);
+}
+
+test "ENG-8108 multi-device init destroys the instance when a function is missing" {
+    const fake = @import("../testing/fake_driver.zig");
+    fake.reset(.{ .missing = "vkGetDeviceProcAddr" });
+    try std.testing.expectError(err.Error.FunctionNotFound, MultiDeviceContext.initWithLoader(std.testing.allocator, .{}, fake.baseLoader()));
+    try std.testing.expectEqual(@as(u32, 1), fake.state.instances_created);
+    try std.testing.expectEqual(@as(i32, 0), fake.state.instances_live);
 }

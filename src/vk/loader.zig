@@ -9,20 +9,31 @@
 //! The loader searches for the Vulkan library in standard locations:
 //! - Linux: libvulkan.so.1
 //! - Windows: vulkan-1.dll
-//! - macOS: libvulkan.1.dylib, libMoltenVK.dylib
+//!   (application directory, System32 and AddDllDirectory directories)
+//! - macOS: libvulkan.1.dylib, libvulkan.dylib, libMoltenVK.dylib
+//!   (executable directory, @rpath, /opt/homebrew/lib, /usr/local/lib)
 
 const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("types.zig");
 
+/// LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: the application directory, System32 and
+/// directories the process added with AddDllDirectory. Unlike the legacy order
+/// this excludes the current directory and PATH, where a DLL can be planted.
+/// Graphics drivers install vulkan-1.dll in System32, but System32 alone would
+/// break applications that ship their own loader or a software implementation
+/// next to the executable. That directory is already trusted: Windows resolves
+/// the executable's own imports from it.
+const windows_load_flags: u32 = 0x1000;
+
 // Use platform-specific dynamic loading (std.DynLib has issues with function pointer calls)
 const c = if (builtin.os.tag == .windows) struct {
-    pub extern "kernel32" fn LoadLibraryA(lpLibFileName: [*:0]const u8) ?*anyopaque;
-    pub extern "kernel32" fn FreeLibrary(hLibModule: *anyopaque) c_int;
-    pub extern "kernel32" fn GetProcAddress(hModule: *anyopaque, lpProcName: [*:0]const u8) ?*anyopaque;
+    pub extern "kernel32" fn LoadLibraryExA(lpLibFileName: [*:0]const u8, hFile: ?*anyopaque, dwFlags: u32) callconv(.winapi) ?*anyopaque;
+    pub extern "kernel32" fn FreeLibrary(hLibModule: *anyopaque) callconv(.winapi) c_int;
+    pub extern "kernel32" fn GetProcAddress(hModule: *anyopaque, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
 
     pub inline fn dlopen(path: [*:0]const u8, _: c_int) ?*anyopaque {
-        return LoadLibraryA(path);
+        return LoadLibraryExA(path, null, windows_load_flags);
     }
     pub inline fn dlclose(handle: *anyopaque) c_int {
         return FreeLibrary(handle);
@@ -48,26 +59,37 @@ pub const LoadError = error{
     OutOfMemory,
 };
 
-/// Platform-specific library names
-const LibraryNames = switch (builtin.os.tag) {
-    .linux, .freebsd, .openbsd, .netbsd => &[_][:0]const u8{
-        "libvulkan.so.1",
-        "libvulkan.so",
-        // Full paths as fallback
-        "/lib/x86_64-linux-gnu/libvulkan.so.1",
-        "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
-        "/usr/lib/libvulkan.so.1",
-    },
-    .windows => &[_][:0]const u8{
-        "vulkan-1.dll",
-    },
-    .macos, .ios, .tvos => &[_][:0]const u8{
-        "libvulkan.1.dylib",
-        "libvulkan.dylib",
-        "libMoltenVK.dylib",
-    },
-    else => &[_][:0]const u8{},
-};
+/// Library names or paths to try on `os`, in order. Takes the OS as a parameter
+/// so that every platform's list can be tested on any host.
+fn libraryNames(comptime os: std.Target.Os.Tag) []const [:0]const u8 {
+    return switch (os) {
+        .linux, .freebsd, .openbsd, .netbsd => &.{
+            "libvulkan.so.1",
+            "libvulkan.so",
+            // Full paths as fallback
+            "/lib/x86_64-linux-gnu/libvulkan.so.1",
+            "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+            "/usr/lib/libvulkan.so.1",
+        },
+        .windows => &.{
+            "vulkan-1.dll",
+        },
+        .macos, .ios, .tvos => comptime blk: {
+            // dyld may look for a bare name in the current directory, so give
+            // it directories. DYLD_LIBRARY_PATH still applies to these paths.
+            const directories = [_][:0]const u8{ "@executable_path/", "@rpath/", "/opt/homebrew/lib/", "/usr/local/lib/" };
+            const libraries = [_][:0]const u8{ "libvulkan.1.dylib", "libvulkan.dylib", "libMoltenVK.dylib" };
+            var paths: []const [:0]const u8 = &.{};
+            for (libraries) |library| {
+                for (directories) |directory| paths = paths ++ .{directory ++ library};
+            }
+            break :blk paths;
+        },
+        else => &.{},
+    };
+}
+
+const LibraryNames = libraryNames(builtin.os.tag);
 
 /// Global function pointer types
 pub const PfnGetInstanceProcAddr = *const fn (?types.Instance, [*:0]const u8) callconv(.c) ?PfnVoidFunction;
@@ -392,6 +414,28 @@ pub const InstanceDispatch = struct {
         return props;
     }
 
+    /// Enumerate the extensions a physical device offers
+    pub fn enumerateDeviceExtensionProperties(
+        self: Self,
+        device: types.PhysicalDevice,
+        allocator: std.mem.Allocator,
+    ) VulkanError![]types.ExtensionProperties {
+        var count: u32 = 0;
+        var result = self.vkEnumerateDeviceExtensionProperties.?(device, null, &count, null);
+        if (result != .success and result != .incomplete) return mapVulkanError(result);
+
+        if (count == 0) return &[_]types.ExtensionProperties{};
+
+        const props = allocator.alloc(types.ExtensionProperties, count) catch return VulkanError.OutOfHostMemory;
+        result = self.vkEnumerateDeviceExtensionProperties.?(device, null, &count, props.ptr);
+        if (result != .success) {
+            allocator.free(props);
+            return mapVulkanError(result);
+        }
+
+        return props[0..count];
+    }
+
     /// Create a logical device
     pub fn createDevice(
         self: Self,
@@ -710,4 +754,38 @@ test "LibraryNames is not empty on supported platforms" {
     {
         try std.testing.expect(LibraryNames.len > 0);
     }
+}
+
+test "ENG-8108 macOS library paths never fall back to the current directory" {
+    const names = libraryNames(.macos);
+    for (names) |name| {
+        const anchored = name[0] == '/' or
+            std.mem.startsWith(u8, name, "@executable_path/") or
+            std.mem.startsWith(u8, name, "@rpath/");
+        if (!anchored) {
+            std.debug.print("dyld may load '{s}' from the current directory\n", .{name});
+            return error.UnanchoredLibraryName;
+        }
+    }
+
+    // The locations and the loader-before-MoltenVK order stay available.
+    var loader_index: ?usize = null;
+    var molten_index: ?usize = null;
+    for (names, 0..) |name, i| {
+        if (std.mem.eql(u8, name, "/opt/homebrew/lib/libvulkan.1.dylib")) loader_index = i;
+        if (std.mem.eql(u8, name, "/usr/local/lib/libMoltenVK.dylib")) molten_index = i;
+    }
+    try std.testing.expect(loader_index.? < molten_index.?);
+}
+
+test "ENG-8108 Windows library search excludes the current directory and PATH" {
+    // Any LOAD_LIBRARY_SEARCH_* flag replaces the legacy search order, which
+    // includes both. No flag (0) selects the legacy order.
+    const APPLICATION_DIR = 0x200;
+    const USER_DIRS = 0x400;
+    const SYSTEM32 = 0x800;
+    const DEFAULT_DIRS = 0x1000;
+    const search_flags = APPLICATION_DIR | USER_DIRS | SYSTEM32 | DEFAULT_DIRS;
+    try std.testing.expect(windows_load_flags & search_flags != 0);
+    try std.testing.expect(windows_load_flags & (SYSTEM32 | DEFAULT_DIRS) != 0);
 }

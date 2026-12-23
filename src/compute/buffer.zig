@@ -18,7 +18,7 @@
 //! - `storage`: GPU read/write, device-local memory
 //! - `uniform`: Constant data, host-visible for updates
 //! - `staging`: CPU to GPU transfers, host-visible
-//! - `readback`: GPU to CPU transfers, host-cached
+//! - `readback`: GPU to CPU transfers, host-cached if available, else host-coherent
 //!
 //! ## Thread Safety
 //!
