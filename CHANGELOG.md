@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `thread_pool` is a lazy dependency: builds with `-Dthread_pool=false` no longer fetch it. `zig build --fetch` on its own skips lazy packages; use `--fetch=all` to prepare an offline build (ENG-8108).
+- `MockContext.allocations` is an array hash map, so lookups stay fast after many frees (ENG-8108).
 
 ### Fixed
 

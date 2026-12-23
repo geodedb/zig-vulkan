@@ -120,7 +120,9 @@ pub const MockContext = struct {
     properties: MockDeviceProperties,
 
     // Resource tracking
-    allocations: std.AutoHashMap(u64, MockAllocation),
+    /// By handle. Handles are never reused, and an array hash map leaves no
+    /// tombstones that would slow down lookups after many removals.
+    allocations: std.AutoArrayHashMapUnmanaged(u64, MockAllocation),
     next_handle: u64 = 1,
     total_allocated: u64 = 0,
 
@@ -146,13 +148,13 @@ pub const MockContext = struct {
         return Self{
             .allocator = allocator,
             .properties = properties,
-            .allocations = std.AutoHashMap(u64, MockAllocation).init(allocator),
+            .allocations = .empty,
             .heaps = heaps,
         };
     }
 
     pub fn deinit(self: *Self) void {
-        self.allocations.deinit();
+        self.allocations.deinit(self.allocator);
         self.injected_errors.deinit(self.allocator);
     }
 
@@ -240,7 +242,7 @@ pub const MockContext = struct {
         const handle = self.next_handle;
         self.next_handle += 1;
 
-        try self.allocations.put(handle, .{
+        try self.allocations.put(self.allocator, handle, .{
             .size = size,
             .heap_index = heap_index,
             .memory_type = memory_type,
@@ -260,7 +262,7 @@ pub const MockContext = struct {
             self.heaps[alloc.heap_index].used -= alloc.size;
             self.total_allocated -= alloc.size;
             self.stats.free_count += 1;
-            _ = self.allocations.remove(handle);
+            _ = self.allocations.swapRemove(handle);
         }
     }
 

@@ -337,8 +337,10 @@ const MemoryChunk = struct {
     /// Whether this chunk slot has been freed (for stable index preservation)
     /// Freed dedicated chunks keep their slot to prevent index invalidation
     is_freed: bool = false,
-    /// The id of every live allocation, by offset
-    live: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    /// The id of every live allocation, by offset. An array hash map, because
+    /// removals from std.AutoHashMapUnmanaged leave tombstones: with offsets that
+    /// keep changing, looking up a missing key then scans much of the table.
+    live: std.AutoArrayHashMapUnmanaged(u64, u64) = .empty,
 
     fn init(
         memory: types.DeviceMemory,
@@ -473,7 +475,7 @@ const MemoryChunk = struct {
     /// This is a rare edge case that only occurs under extreme memory pressure.
     fn free(self: *MemoryChunk, offset: u64, size: u64, host_allocator: std.mem.Allocator, enable_coalesce: bool) void {
         self.allocation_count -|= 1; // Saturating to handle edge cases
-        _ = self.live.remove(offset);
+        _ = self.live.swapRemove(offset);
 
         // Add to free list
         const new_region = FreeRegion{ .offset = offset, .size = size };
