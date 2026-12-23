@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Context.probe` reports an allocation failure in the queue family query through `probe_error` (ENG-8108).
 - The instance or device is destroyed when its function table cannot be loaded, also in `MultiDeviceContext` (ENG-8108).
 - On Apple platforms, instances enumerate portability drivers such as MoltenVK, and devices that offer `VK_KHR_portability_subset` have it enabled (ENG-8108).
+- `PooledAllocator` and `PooledBuffer` compile on Zig 0.16. Readback memory falls back to uncached coherent memory, a failed `vkMapMemory` is returned as an error, freed blocks are not freed again, and `compact` no longer invalidates live suballocations (ENG-8108).
+- The usage pools (`RingBufferPool`, `BlockPool`, `LinearPool`, `PoolManager`) compile on Zig 0.16. They return `MemoryMapFailed` instead of an unmapped pool and release everything when creation fails. `RingBufferPool` no longer hands out memory that is still in use (ENG-8108).
+- `Context.init` destroys the debug messenger when a later step fails (ENG-8108).
+- Timing, compiler detection and the benchmark program compile for Windows (ENG-8108).
 - `DescriptorSetLayout` copies its bindings instead of keeping the caller's slice (ENG-8108).
 - `version` and `version_string` match the package version again (ENG-8108).
 

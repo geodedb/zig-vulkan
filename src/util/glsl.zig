@@ -44,11 +44,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-/// Zig 0.16.0 compat: libc-based monotonic timestamp (ns)
+/// Zig 0.16.0 compat: monotonic timestamp (ns)
 fn nanoTimestamp() i128 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+    return std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).nanoseconds;
 }
 
 /// Zig 0.16.0 compat: get a global single-threaded Io instance
@@ -441,7 +439,7 @@ pub const Compiler = struct {
 
         // Check if compiler is in PATH (platform-specific)
         const path_env = if (builtin.os.tag == .windows)
-            std.process.getEnvVarOwned(allocator, "PATH") catch return null
+            std.process.Environ.getAlloc(.{ .block = .global }, allocator, "PATH") catch return null
         else
             std.mem.span(std.c.getenv("PATH") orelse return null);
         defer if (builtin.os.tag == .windows) allocator.free(path_env);
@@ -757,7 +755,7 @@ pub const HlslCompiler = struct {
 
         // Check if DXC is in PATH (platform-specific)
         const path_env = if (builtin.os.tag == .windows)
-            std.process.getEnvVarOwned(allocator, "PATH") catch return null
+            std.process.Environ.getAlloc(.{ .block = .global }, allocator, "PATH") catch return null
         else
             std.mem.span(std.c.getenv("PATH") orelse return null);
         defer if (builtin.os.tag == .windows) allocator.free(path_env);

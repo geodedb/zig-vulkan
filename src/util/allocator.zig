@@ -182,35 +182,9 @@ pub const SimpleAllocator = struct {
     /// none that is HOST_CACHED, so readback prefers cached memory (fast host
     /// reads) and accepts coherent memory.
     fn selectMemoryType(self: Self, type_bits: u32, usage: MemoryUsage) ?u32 {
-        if (self.findMemoryType(type_bits, getRequiredProperties(usage))) |index| return index;
+        if (findMemoryType(&self.memory_properties, type_bits, getRequiredProperties(usage))) |index| return index;
         if (usage != .gpu_to_cpu) return null;
-        return self.findMemoryType(type_bits, .{ .host_visible = true, .host_coherent = true });
-    }
-
-    /// Find a suitable memory type
-    fn findMemoryType(
-        self: Self,
-        type_bits: u32,
-        required_properties: types.MemoryPropertyFlags,
-    ) ?u32 {
-        // Vulkan spec guarantees memory_type_count <= VK_MAX_MEMORY_TYPES (32)
-        // Validate this to ensure u5 cast is safe for bit shift operation
-        const type_count = self.memory_properties.memory_type_count;
-        if (type_count > 32) {
-            std.log.err("Invalid memory_type_count {d} exceeds Vulkan maximum of 32", .{type_count});
-            return null;
-        }
-        for (0..type_count) |i| {
-            // Safe cast: i < type_count <= 32, so i fits in u5 (0-31)
-            const idx: u5 = @intCast(i);
-            if ((type_bits & (@as(u32, 1) << idx)) != 0) {
-                const props = self.memory_properties.memory_types[i].property_flags;
-                if (hasRequiredProperties(props, required_properties)) {
-                    return @intCast(i);
-                }
-            }
-        }
-        return null;
+        return findMemoryType(&self.memory_properties, type_bits, .{ .host_visible = true, .host_coherent = true });
     }
 
     /// Get allocation statistics
@@ -228,6 +202,28 @@ fn getRequiredProperties(usage: MemoryUsage) types.MemoryPropertyFlags {
         .gpu_to_cpu => .{ .host_visible = true, .host_cached = true },
         .cpu_and_gpu => .{ .host_visible = true, .host_coherent = true },
     };
+}
+
+/// Find the first memory type in `type_bits` that has the required properties.
+pub fn findMemoryType(
+    memory_properties: *const types.PhysicalDeviceMemoryProperties,
+    type_bits: u32,
+    required_properties: types.MemoryPropertyFlags,
+) ?u32 {
+    // Vulkan spec guarantees memory_type_count <= VK_MAX_MEMORY_TYPES (32)
+    // Validate this to ensure u5 cast is safe for bit shift operation
+    const type_count = memory_properties.memory_type_count;
+    if (type_count > types.MAX_MEMORY_TYPES) {
+        std.log.err("Invalid memory_type_count {d} exceeds Vulkan maximum of 32", .{type_count});
+        return null;
+    }
+    for (memory_properties.memory_types[0..type_count], 0..) |memory_type, i| {
+        const bit = @as(u32, 1) << @as(u5, @intCast(i));
+        if (type_bits & bit != 0 and hasRequiredProperties(memory_type.property_flags, required_properties)) {
+            return @intCast(i);
+        }
+    }
+    return null;
 }
 
 /// Check if memory properties include required properties

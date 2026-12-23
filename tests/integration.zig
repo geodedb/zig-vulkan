@@ -1407,11 +1407,54 @@ test "pooled allocator - basic allocation" {
     );
     defer pool.deinit();
 
-    // Pooled allocator initialized successfully
+    // Write to and read from suballocated buffers of every host usage.
+    var readback = try vulkan.PooledBuffer.init(&pool, &ctx, 1024, .readback);
+    defer readback.deinit(&pool);
+    var staging = try vulkan.PooledBuffer.init(&pool, &ctx, 1024, .staging);
+    defer staging.deinit(&pool);
+    const written = [_]u32{ 1, 2, 3, 4 };
+    try staging.writeSlice(u32, &written);
+    var seen: [4]u32 = undefined;
+    try staging.readSlice(u32, &seen);
+    try std.testing.expectEqualSlices(u32, &written, &seen);
+    try readback.readSlice(u32, &seen);
+
     const stats = pool.getStats();
     std.debug.print("\nPooled allocator test passed (total allocations: {})\n", .{
         stats.total_allocations,
     });
+}
+
+test "usage pools - allocate from every pool" {
+    if (!vulkan.isAvailable()) {
+        std.debug.print("\n{s}\n", .{skip_message});
+        return;
+    }
+
+    var ctx = vulkan.Context.init(std.testing.allocator, .{}) catch |e| {
+        if (e == vulkan.Error.NoDevices or e == vulkan.Error.NoComputeQueue) {
+            return;
+        }
+        return e;
+    };
+    defer ctx.deinit();
+
+    var manager = vulkan.PoolManager.init(std.testing.allocator, &ctx);
+    defer manager.deinit();
+    manager.default_streaming_size = 64 * 1024;
+    manager.default_scratch_size = 64 * 1024;
+    manager.default_staging_size = 64 * 1024;
+
+    const streaming = try (try manager.getStreamingPool()).allocate(1000);
+    const staging = try (try manager.getStagingPool()).allocate(1000);
+    const scratch = try (try manager.getScratchPool()).allocate(1000, 256);
+    const index = try manager.createBlockPool(256, 4, .{ .storage_buffer = true }, true);
+    const block = try manager.getBlockPool(index).?.allocate();
+    for ([_]?*anyopaque{ streaming.mapped_ptr, staging.mapped_ptr, scratch.ptr, block.ptr }) |ptr| {
+        const bytes: [*]volatile u8 = @ptrCast(ptr.?);
+        bytes[0] = 0xa5;
+        try std.testing.expectEqual(@as(u8, 0xa5), bytes[0]);
+    }
 }
 
 // =============================================================================

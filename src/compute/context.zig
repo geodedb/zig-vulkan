@@ -508,6 +508,7 @@ pub const Context = struct {
             };
             debug_messenger = inst_dispatch.createDebugUtilsMessengerEXT(instance, &debug_info) catch null;
         }
+        errdefer if (debug_messenger) |messenger| inst_dispatch.destroyDebugUtilsMessengerEXT(instance, messenger);
 
         // Enumerate and select physical device
         const devices = try inst_dispatch.enumeratePhysicalDevices(instance, allocator);
@@ -906,4 +907,19 @@ test "ENG-8108 portability subset is enabled exactly where the device offers it"
     fake.reset(.{ .device_extensions = &.{"VK_KHR_swapchain"} });
     try initAndDestroyFakeContext();
     try std.testing.expectEqual(@as(usize, 0), fake.state.enabled_device_extensions.count);
+}
+
+test "ENG-8108 context init destroys the debug messenger when a later step fails" {
+    const cases = [_]struct { state: fake.State, expected: err.Error }{
+        .{ .state = .{ .device_count = 0 }, .expected = err.Error.NoDevices },
+        .{ .state = .{ .command_pool_result = .error_out_of_device_memory }, .expected = err.Error.OutOfDeviceMemory },
+    };
+    for (cases) |case| {
+        fake.reset(case.state);
+        try std.testing.expectError(case.expected, Context.initWithLoader(std.testing.allocator, .{ .enable_debug_utils = true }, fake.baseLoader()));
+        try std.testing.expectEqual(@as(u32, 1), fake.state.messengers_created);
+        try std.testing.expectEqual(@as(i32, 0), fake.state.messengers_live);
+        try std.testing.expectEqual(@as(i32, 0), fake.state.devices_live);
+        try std.testing.expectEqual(@as(i32, 0), fake.state.instances_live);
+    }
 }

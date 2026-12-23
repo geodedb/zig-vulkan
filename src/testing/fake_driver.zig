@@ -8,6 +8,7 @@
 const std = @import("std");
 const types = @import("../vk/types.zig");
 const loader = @import("../vk/loader.zig");
+const Context = @import("../compute/context.zig").Context;
 
 pub const State = struct {
     /// Lookups of this function return null, as if the driver lacked it.
@@ -16,12 +17,22 @@ pub const State = struct {
     device_extensions: []const []const u8 = &.{},
     device_count: u32 = 1,
     map_result: types.Result = .success,
+    allocate_result: types.Result = .success,
+    bind_result: types.Result = .success,
+    command_pool_result: types.Result = .success,
 
     instances_live: i32 = 0,
     instances_created: u32 = 0,
     devices_live: i32 = 0,
     devices_created: u32 = 0,
     memory_live: i32 = 0,
+    memory_allocated: u32 = 0,
+    /// Every block freed, by the order in which it was allocated.
+    memory_freed: [16]u32 = undefined,
+    memory_freed_count: usize = 0,
+    buffers_live: i32 = 0,
+    messengers_live: i32 = 0,
+    messengers_created: u32 = 0,
     instance_flags: u32 = 0,
     enabled_instance_extensions: Names = .{},
     enabled_device_extensions: Names = .{},
@@ -63,6 +74,21 @@ pub fn baseLoader() loader.BaseLoader {
 
 pub fn fakeHandle(comptime T: type, address: usize) T {
     return @ptrFromInt(address);
+}
+
+/// A context whose device dispatch table comes from the fake driver. Only the
+/// fields that buffer and memory code reads are set.
+pub fn bufferContext(allocator: std.mem.Allocator, properties: types.PhysicalDeviceMemoryProperties) Context {
+    var ctx: Context = undefined;
+    ctx.allocator = allocator;
+    ctx.device = fakeHandle(types.Device, 0x4000);
+    ctx.device_dispatch = memoryDispatch();
+    ctx.device_dispatch.vkCreateBuffer = functions.vkCreateBuffer;
+    ctx.device_dispatch.vkDestroyBuffer = functions.vkDestroyBuffer;
+    ctx.device_dispatch.vkGetBufferMemoryRequirements = functions.vkGetBufferMemoryRequirements;
+    ctx.device_dispatch.vkBindBufferMemory = functions.vkBindBufferMemory;
+    ctx.memory_properties = properties;
+    return ctx;
 }
 
 /// A device dispatch table with only the memory functions.
@@ -114,6 +140,8 @@ fn listExtensions(names: []const []const u8, count: *u32, out: ?[*]types.Extensi
     count.* = @intCast(names.len);
     return .success;
 }
+
+const memory_base = 0x70000;
 
 const functions = struct {
     pub fn vkCreateInstance(info: *const types.InstanceCreateInfo, _: ?*const anyopaque, out: *types.Instance) callconv(.c) types.Result {
@@ -183,16 +211,20 @@ const functions = struct {
     }
     pub fn vkCreateCommandPool(_: types.Device, _: *const types.CommandPoolCreateInfo, _: ?*const anyopaque, out: *types.CommandPool) callconv(.c) types.Result {
         out.* = fakeHandle(types.CommandPool, 0x6000);
-        return .success;
+        return state.command_pool_result;
     }
     pub fn vkDestroyCommandPool(_: types.Device, _: types.CommandPool, _: ?*const anyopaque) callconv(.c) void {}
 
     pub fn vkAllocateMemory(_: types.Device, _: *const types.MemoryAllocateInfo, _: ?*const anyopaque, out: *types.DeviceMemory) callconv(.c) types.Result {
+        if (state.allocate_result != .success) return state.allocate_result;
+        out.* = fakeHandle(types.DeviceMemory, memory_base + state.memory_allocated * 0x100);
         state.memory_live += 1;
-        out.* = fakeHandle(types.DeviceMemory, 0x7000);
+        state.memory_allocated += 1;
         return .success;
     }
-    pub fn vkFreeMemory(_: types.Device, _: types.DeviceMemory, _: ?*const anyopaque) callconv(.c) void {
+    pub fn vkFreeMemory(_: types.Device, memory: types.DeviceMemory, _: ?*const anyopaque) callconv(.c) void {
+        state.memory_freed[state.memory_freed_count] = @intCast((@intFromPtr(memory) - memory_base) / 0x100);
+        state.memory_freed_count += 1;
         state.memory_live -= 1;
     }
     var mapping: [4096]u8 align(64) = undefined;
@@ -201,6 +233,32 @@ const functions = struct {
         return state.map_result;
     }
     pub fn vkUnmapMemory(_: types.Device, _: types.DeviceMemory) callconv(.c) void {}
+
+    pub fn vkCreateBuffer(_: types.Device, _: *const types.BufferCreateInfo, _: ?*const anyopaque, out: *types.Buffer) callconv(.c) types.Result {
+        out.* = fakeHandle(types.Buffer, 0x9000);
+        state.buffers_live += 1;
+        return .success;
+    }
+    pub fn vkDestroyBuffer(_: types.Device, _: types.Buffer, _: ?*const anyopaque) callconv(.c) void {
+        state.buffers_live -= 1;
+    }
+    pub fn vkGetBufferMemoryRequirements(_: types.Device, _: types.Buffer, out: *types.MemoryRequirements) callconv(.c) void {
+        out.* = .{ .size = 4096, .alignment = 16, .memory_type_bits = std.math.maxInt(u32) };
+    }
+    pub fn vkBindBufferMemory(_: types.Device, _: types.Buffer, _: types.DeviceMemory, _: u64) callconv(.c) types.Result {
+        return state.bind_result;
+    }
+
+    pub fn vkCreateDebugUtilsMessengerEXT(_: types.Instance, _: *const types.DebugUtilsMessengerCreateInfoEXT, _: ?*const anyopaque, out: *types.DebugUtilsMessengerEXT) callconv(.c) types.Result {
+        out.* = fakeHandle(types.DebugUtilsMessengerEXT, 0xa000);
+        state.messengers_live += 1;
+        state.messengers_created += 1;
+        return .success;
+    }
+    pub fn vkDestroyDebugUtilsMessengerEXT(_: types.Instance, _: types.DebugUtilsMessengerEXT, _: ?*const anyopaque) callconv(.c) void {
+        // A messenger must go before its instance.
+        if (state.instances_live > 0) state.messengers_live -= 1;
+    }
 
     pub fn vkCreateDescriptorSetLayout(_: types.Device, _: *const types.DescriptorSetLayoutCreateInfo, _: ?*const anyopaque, out: *types.DescriptorSetLayout) callconv(.c) types.Result {
         out.* = fakeHandle(types.DescriptorSetLayout, 0x8000);

@@ -98,12 +98,9 @@ pub const ShaderCacheStats = glsl.ShaderCache.CacheStats;
 pub const compileWithCache = glsl.compileWithCache;
 
 // Zig 0.16.0 compat: std.time.nanoTimestamp() was removed.
-// Since this library links libc, use clock_gettime(MONOTONIC) directly.
+// The std.Io clock also works on Windows, which has no clock_gettime.
 pub fn nanoTimestamp() i128 {
-    const std_inner = @import("std");
-    var ts: std_inner.c.timespec = undefined;
-    _ = std_inner.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(i128, ts.sec) * std_inner.time.ns_per_s + ts.nsec;
+    return @import("std").Io.Clock.awake.now(@import("std").Io.Threaded.global_single_threaded.io()).nanoseconds;
 }
 
 test {
