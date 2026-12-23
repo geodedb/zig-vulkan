@@ -6,7 +6,7 @@ This document describes the architecture of the Zig Vulkan Compute Library (v0.6
 
 The library is organized into four main layers:
 
-```
+```text
 ┌────────────────────────────────────────────────────────────────────┐
 │                          Application                                │
 ├────────────────────────────────────────────────────────────────────┤
@@ -31,6 +31,7 @@ The library is organized into four main layers:
 ### `src/vk/` - Low-Level Vulkan Bindings
 
 **`types.zig`**
+
 - All Vulkan type definitions
 - Enumerations and constants
 - Structure definitions matching Vulkan specification
@@ -38,6 +39,7 @@ The library is organized into four main layers:
 - Descriptor update template types
 
 **`loader.zig`**
+
 - Dynamic library loading (`libvulkan.so.1`, `vulkan-1.dll`, etc.)
 - Function pointer dispatch tables:
   - `BaseLoader`: Initial library load and vkGetInstanceProcAddr
@@ -47,6 +49,7 @@ The library is organized into four main layers:
 - Platform-specific library name handling
 
 **`error.zig`**
+
 - Unified error handling with VkResult to Zig error mapping
 - `ErrorContext`: Detailed error information with source location
 - `ErrorTrace`: Error chaining for debugging
@@ -56,6 +59,7 @@ The library is organized into four main layers:
 ### `src/compute/` - High-Level Compute API
 
 **`context.zig`**
+
 - Main entry point for the library
 - `Context`: Manages Vulkan instance, device, queues
 - `Options`: Configuration for context creation
@@ -64,6 +68,7 @@ The library is organized into four main layers:
 - Debug utilities integration
 
 **`buffer.zig`**
+
 - `Buffer`: GPU buffer abstraction
 - `BufferUsage`: Semantic buffer usage patterns (storage, staging, readback, uniform)
 - `Transfer`: Buffer copy and barrier operations
@@ -71,6 +76,7 @@ The library is organized into four main layers:
 - Memory management integration
 
 **`pipeline.zig`**
+
 - `ShaderModule`: SPIR-V shader loading with validation
 - `DescriptorSetLayout`: Descriptor binding specifications
 - `DescriptorPool`: Descriptor set allocation
@@ -80,6 +86,7 @@ The library is organized into four main layers:
 - Specialization constants support
 
 **`command.zig`**
+
 - `CommandBuffer`: Command recording abstraction
 - `Fence`: CPU-GPU synchronization
 - `Semaphore`: GPU-GPU synchronization
@@ -88,6 +95,7 @@ The library is organized into four main layers:
 - `PipelineStatisticsQuery`: GPU workload statistics
 
 **`queue.zig`**
+
 - `QueueManager`: Multi-queue management
 - `QueueFamilyInfo`: Queue family enumeration
 - `TimelineSemaphore`: Timeline-based synchronization
@@ -96,12 +104,14 @@ The library is organized into four main layers:
 - `BufferOwnershipTransfer`, `ImageOwnershipTransfer`
 
 **`dispatch.zig`**
+
 - `ComputeDispatcher`: High-level dispatch helper
 - `WorkgroupSize`: Workgroup configuration
 - `DispatchDimensions`: Automatic workgroup calculation
 - `DispatchBatch`: Batched dispatch recording
 
 **`multi_device.zig`**
+
 - `MultiDeviceContext`: Multi-GPU management
 - `PhysicalDeviceHandle`: Per-device wrapper
 - `DeviceSelector`: Device selection criteria
@@ -109,6 +119,7 @@ The library is organized into four main layers:
 - `DevicePool`: Device load balancing
 
 **`extensions.zig`**
+
 - Extension capability queries:
   - `SubgroupCapabilities`: Subgroup operations
   - `DescriptorIndexingCapabilities`: Bindless descriptors
@@ -123,12 +134,14 @@ The library is organized into four main layers:
 - `MemoryPressureHandler`: Automatic resource eviction
 
 **`async_compute.zig`**
+
 - `AsyncCoordinator`: Overlapping compute/transfer
 - `FrameSync`: Frame-based synchronization
 - `StreamBuffer`: Double-buffer helpers
 - Resource state tracking
 
 **`graph.zig`**
+
 - `ComputeGraph`: DAG-based task scheduling
 - `TaskNode`: Compute task definition
 - `ResourceHandle`, `ResourceUsage`: Resource tracking
@@ -136,6 +149,7 @@ The library is organized into four main layers:
 - Parallel task execution by levels
 
 **`profiling.zig`**
+
 - `ComputeProfiler`: GPU performance profiling
 - `ProfileResult`: Timing measurements
 - `ProfileStats`: Aggregated statistics
@@ -144,22 +158,26 @@ The library is organized into four main layers:
 ### `src/util/` - Utilities
 
 **`allocator.zig`**
+
 - `SimpleAllocator`: Basic GPU memory allocator
 - `MemoryUsage`: Memory usage patterns
 - `Alignment`: Alignment utilities
 
 **`pooled_allocator.zig`**
+
 - `PooledAllocator`: Efficient memory suballocation
 - `PoolConfig`: Pool configuration
 - `Suballocation`: Allocation result with offset
 - `AllocatorStats`: Fragmentation tracking
 
 **`validation.zig`**
+
 - SPIR-V validation utilities
 - `SpirvValidationResult`: Validation status
 - `SpirvInfo`: Shader metadata extraction
 
 **`glsl.zig`**
+
 - `Compiler`: GLSL to SPIR-V compilation (glslangValidator/glslc)
 - `HlslCompiler`: HLSL to SPIR-V compilation (DXC)
 - `UnifiedCompiler`: Multi-language support
@@ -167,11 +185,13 @@ The library is organized into four main layers:
 - `detectLanguage()`: Automatic source language detection
 
 **`reflection.zig`**
+
 - `ShaderReflection`: SPIR-V reflection
 - `ReflectedBinding`: Descriptor binding info
 - `PushConstantInfo`: Push constant layout
 
 **`error_recovery.zig`**
+
 - `DeviceLostHandler`: Automatic device recovery
 - `RecreationError`: Recovery error types
 - `DeviceLostConfig`: Recovery configuration
@@ -179,16 +199,19 @@ The library is organized into four main layers:
 - Priority-based resource recreation
 
 **`hot_reload.zig`**
+
 - `ShaderWatcher`: File change detection
 - `HotReloadShader`: Auto-reloading shader
 - Development workflow support
 
 **`resource_aliasing.zig`**
+
 - `AliasingPool`: Memory aliasing for temporaries
 - `ResourceLifetime`: Lifetime tracking
 - `AliasedResource`: Overlapping allocations
 
 **`debug_labels.zig`**
+
 - `DebugUtils`: RenderDoc/NSight integration
 - `DebugCategory`, `DebugColors`: Label organization
 - `ScopedLabel`: RAII-style labels
@@ -197,6 +220,7 @@ The library is organized into four main layers:
 ### `src/descriptor/` - Descriptor Management
 
 **`template.zig`**
+
 - `UpdateTemplate`: Descriptor update templates
 - `TemplateBuilder`: Template construction
 - `TemplateCache`: Template reuse
@@ -205,6 +229,7 @@ The library is organized into four main layers:
 ### `src/memory/` - Memory Pools
 
 **`usage_pools.zig`**
+
 - `RingBufferPool`: Per-frame allocations
 - `BlockPool`: Fixed-size block allocations
 - `LinearPool`: Bump allocator
@@ -214,6 +239,7 @@ The library is organized into four main layers:
 ### `src/command/` - Command Recording
 
 **`batch.zig`**
+
 - `BatchRecorder`: Batch command recording
 - `ReusableCommandBuffer`: Command buffer reuse
 - `ResourceAccess`: Access tracking
@@ -222,6 +248,7 @@ The library is organized into four main layers:
 ### `src/pipeline/` - Pipeline Management
 
 **`variants.zig`**
+
 - `ShaderVariantManager`: Specialization caching
 - `VariantBuilder`: Variant construction
 - `VariantSystem`: Variant system management
@@ -257,6 +284,7 @@ if (!vulkan.isAvailable()) {
 ### 4. Dynamic Loading
 
 Vulkan symbols are loaded dynamically:
+
 - Build succeeds without Vulkan SDK
 - Runtime detection of Vulkan availability
 - Works with system-provided or container-provided Vulkan
@@ -264,6 +292,7 @@ Vulkan symbols are loaded dynamically:
 ### 5. Zero-Cost Abstractions
 
 High-level types are thin wrappers:
+
 - No hidden allocations
 - Direct mapping to Vulkan concepts
 - Inline function calls where possible
@@ -271,6 +300,7 @@ High-level types are thin wrappers:
 ### 6. Production-Ready Error Handling
 
 Comprehensive error context:
+
 ```zig
 const ctx = vulkan.ErrorContext.from(
     vulkan.Error.OutOfDeviceMemory,
@@ -310,7 +340,7 @@ The library provides multiple allocation strategies:
 |-------|-----------|----------|
 | `gpu_only` | Device-local | Compute buffers |
 | `cpu_to_gpu` | Host-visible, coherent | Staging/upload |
-| `gpu_to_cpu` | Host-visible, cached | Readback |
+| `gpu_to_cpu` | Host-visible, cached if available, else coherent | Readback |
 | `cpu_and_gpu` | Host-visible, coherent | Convenience |
 
 ### Memory Pressure Handling
@@ -336,11 +366,13 @@ handler.registerResource(.{
 ### Error Categories
 
 **Fatal (require context recreation):**
+
 - `DeviceLost` - GPU crashed or hung
 - `VulkanUnavailable` - No Vulkan runtime
 - `IncompatibleDriver` - Driver incompatible
 
 **Recoverable:**
+
 - `OutOfHostMemory` - Reduce allocation size
 - `OutOfDeviceMemory` - Free other resources
 - `Timeout` - Retry operation
@@ -364,10 +396,12 @@ try handler.handleDeviceLost();  // Recreates resources by priority
 ## Synchronization Model
 
 ### CPU-GPU Sync
+
 - Fences: Wait for GPU work to complete
 - Memory barriers: Ensure memory visibility
 
 ### GPU-GPU Sync
+
 - Semaphores: Order between queue submissions
 - Timeline semaphores: Value-based synchronization
 - Pipeline barriers: Order within command buffer

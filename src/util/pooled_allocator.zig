@@ -281,8 +281,9 @@ pub const Suballocation = struct {
     is_dedicated: bool,
     /// Internal: chunk index for pool tracking
     chunk_index: u32,
-    /// Internal: tells this chunk from others that had the same index before
-    chunk_generation: u64 = 0,
+    /// Internal: unique per allocation, because its range, chunk index and even
+    /// memory handle can be used again after a free
+    id: u64 = 0,
 
     /// Get mapped pointer as typed slice
     /// Returns null if not mapped, size is not a multiple of sizeof(T), or pointer is misaligned
@@ -336,8 +337,8 @@ const MemoryChunk = struct {
     /// Whether this chunk slot has been freed (for stable index preservation)
     /// Freed dedicated chunks keep their slot to prevent index invalidation
     is_freed: bool = false,
-    /// Unique per chunk. The slot and even the memory handle can come back.
-    generation: u64 = 0,
+    /// The id of every live allocation, by offset
+    live: std.AutoHashMapUnmanaged(u64, u64) = .empty,
 
     fn init(
         memory: types.DeviceMemory,
@@ -374,6 +375,7 @@ const MemoryChunk = struct {
 
     fn deinit(self: *MemoryChunk, host_allocator: std.mem.Allocator) void {
         self.free_regions.deinit(host_allocator);
+        self.live.deinit(host_allocator);
     }
 
     /// Free the Vulkan memory and leave an empty slot.
@@ -398,11 +400,12 @@ const MemoryChunk = struct {
         };
     }
 
-    /// Try to allocate from this chunk
+    /// Try to allocate from this chunk. `id` identifies the new allocation.
     fn allocate(
         self: *MemoryChunk,
         size: u64,
         alignment: u64,
+        id: u64,
         host_allocator: std.mem.Allocator,
     ) ?struct { offset: u64, actual_size: u64 } {
         // Find best-fit free region
@@ -436,6 +439,9 @@ const MemoryChunk = struct {
             const actual_size = Alignment.addChecked(size, offset_waste) orelse return null;
             const new_offset = Alignment.addChecked(aligned_offset, size) orelse return null;
 
+            // Reserve host memory first, so that a failure changes nothing.
+            self.live.ensureUnusedCapacity(host_allocator, 1) catch return null;
+
             // What stays free: the alignment padding before the allocation and
             // the remainder after it. Either may be empty.
             const padding = FreeRegion{ .offset = region.offset, .size = offset_waste };
@@ -451,21 +457,12 @@ const MemoryChunk = struct {
                 _ = self.free_regions.orderedRemove(idx);
             }
 
+            self.live.putAssumeCapacity(aligned_offset, id);
             self.allocation_count += 1;
             return .{ .offset = aligned_offset, .actual_size = size };
         }
 
         return null;
-    }
-
-    /// Whether a range lies in this chunk and none of it is free
-    fn isAllocated(self: *const MemoryChunk, offset: u64, size: u64) bool {
-        const end = Alignment.addChecked(offset, size) orelse return false;
-        if (end > self.size) return false;
-        for (self.free_regions.items) |region| {
-            if (region.offset < end and offset < region.offset + region.size) return false;
-        }
-        return true;
     }
 
     /// Free an allocation within this chunk
@@ -476,6 +473,7 @@ const MemoryChunk = struct {
     /// This is a rare edge case that only occurs under extreme memory pressure.
     fn free(self: *MemoryChunk, offset: u64, size: u64, host_allocator: std.mem.Allocator, enable_coalesce: bool) void {
         self.allocation_count -|= 1; // Saturating to handle edge cases
+        _ = self.live.remove(offset);
 
         // Add to free list
         const new_region = FreeRegion{ .offset = offset, .size = size };
@@ -644,8 +642,8 @@ pub const PooledAllocator = struct {
     /// Statistics
     stats: AllocatorStats,
 
-    /// Generation of the last chunk created
-    last_generation: u64 = 0,
+    /// Id of the last allocation
+    last_id: u64 = 0,
 
     const Self = @This();
 
@@ -690,7 +688,8 @@ pub const PooledAllocator = struct {
             usage,
         ) orelse return err.Error.NoSuitableMemoryType;
 
-        const size = @max(requirements.size, self.config.min_allocation_size);
+        // Vulkan never asks for 0 bytes; two such allocations would share an offset.
+        const size = @max(requirements.size, self.config.min_allocation_size, 1);
         const alignment = @max(requirements.alignment, 1);
 
         // Check if this should be a dedicated allocation
@@ -719,10 +718,11 @@ pub const PooledAllocator = struct {
         alignment: u64,
         usage: MemoryUsage,
     ) ?Suballocation {
+        const id = self.nextId();
         for (pool.chunks.items, 0..) |*chunk, chunk_idx| {
             if (chunk.is_dedicated) continue;
 
-            if (chunk.allocate(size, alignment, self.host_allocator)) |result| {
+            if (chunk.allocate(size, alignment, id, self.host_allocator)) |result| {
                 self.updateStatsOnAlloc(size, usage, result.actual_size - size);
                 self.updateFreeListStats();
 
@@ -740,7 +740,7 @@ pub const PooledAllocator = struct {
                     .usage = usage,
                     .is_dedicated = false,
                     .chunk_index = @intCast(chunk_idx),
-                    .chunk_generation = chunk.generation,
+                    .id = id,
                 };
             }
         }
@@ -798,12 +798,12 @@ pub const PooledAllocator = struct {
 
         // Create chunk
         var chunk = MemoryChunk.init(memory, chunk_size, memory_type_index, mapped_base, false, self.host_allocator);
-        chunk.generation = self.nextGeneration();
+        const id = self.nextId();
 
         // Allocate from the new chunk
-        const alloc_result = chunk.allocate(size, alignment, self.host_allocator) orelse {
-            // This should never happen on a fresh chunk, but handle gracefully
-            std.log.err("PooledAllocator: allocation from fresh chunk failed - chunk initialization likely failed", .{});
+        const alloc_result = chunk.allocate(size, alignment, id, self.host_allocator) orelse {
+            // A fresh chunk is large enough, so host memory for tracking ran out.
+            std.log.warn("PooledAllocator: allocation from fresh chunk failed - out of host memory", .{});
             chunk.deinit(self.host_allocator);
             self.dispatch.vkFreeMemory.?(self.device, memory, null);
             return err.Error.OutOfHostMemory;
@@ -837,7 +837,7 @@ pub const PooledAllocator = struct {
             .usage = usage,
             .is_dedicated = false,
             .chunk_index = chunk_idx,
-            .chunk_generation = chunk.generation,
+            .id = id,
         };
     }
 
@@ -888,9 +888,14 @@ pub const PooledAllocator = struct {
             true, // is_dedicated
             self.host_allocator,
         );
-        chunk.generation = self.nextGeneration();
+        const id = self.nextId();
+        chunk.live.put(self.host_allocator, 0, id) catch {
+            self.dispatch.vkFreeMemory.?(self.device, memory, null);
+            return err.Error.OutOfHostMemory;
+        };
 
         const chunk_idx = pool.store(chunk, self.host_allocator) catch {
+            chunk.deinit(self.host_allocator);
             self.dispatch.vkFreeMemory.?(self.device, memory, null);
             return err.Error.OutOfHostMemory;
         };
@@ -912,20 +917,20 @@ pub const PooledAllocator = struct {
             .usage = usage,
             .is_dedicated = true,
             .chunk_index = chunk_idx,
-            .chunk_generation = chunk.generation,
+            .id = id,
         };
     }
 
-    fn nextGeneration(self: *Self) u64 {
-        self.last_generation += 1;
-        return self.last_generation;
+    fn nextId(self: *Self) u64 {
+        self.last_id += 1;
+        return self.last_id;
     }
 
     /// Free a suballocation
     ///
-    /// A second free of the same allocation is ignored with a warning, unless
-    /// the range has been allocated again from the same chunk in the meantime:
-    /// then it cannot be told from a free of the new allocation.
+    /// A second free of the same allocation is always ignored with a warning, even
+    /// if its memory has been allocated again. `alloc` must come from this
+    /// allocator: one from another PooledAllocator is not detected reliably.
     pub fn free(self: *Self, alloc: Suballocation) void {
         const chunk = self.findChunk(alloc) orelse {
             std.log.warn("PooledAllocator.free: ignored, allocation at offset {d} is not live (freed twice?)", .{alloc.offset});
@@ -960,11 +965,8 @@ pub const PooledAllocator = struct {
         if (alloc.chunk_index >= pool.chunks.items.len) return null;
 
         const chunk = &pool.chunks.items[alloc.chunk_index];
-        if (chunk.is_freed or
-            chunk.generation != alloc.chunk_generation or
-            chunk.memory != alloc.memory or
-            chunk.is_dedicated != alloc.is_dedicated) return null;
-        if (!chunk.is_dedicated and !chunk.isAllocated(alloc.offset, alloc.size)) return null;
+        const id = chunk.live.get(alloc.offset) orelse return null;
+        if (id != alloc.id) return null;
         return chunk;
     }
 
@@ -1512,6 +1514,55 @@ test "ENG-8108 pooled stale or repeated free is ignored" {
             try std.testing.expect(a.memory != b.memory or a.offset != b.offset);
         }
     }
+}
+
+test "ENG-8108 pooled stale free is ignored after its range was allocated again" {
+    const log_level = std.testing.log_level;
+    defer std.testing.log_level = log_level;
+    std.testing.log_level = .err; // Each ignored free logs a warning.
+    // The new allocation is larger than the old one, or has the same range.
+    for ([_]u64{ 512, 256 }) |size| {
+        fake.reset(.{});
+        var allocator = testAllocator(host_only);
+        defer allocator.deinit();
+        const old = try allocator.allocate(request(256), .cpu_to_gpu);
+        allocator.free(old);
+        const live = try allocator.allocate(request(size), .cpu_to_gpu);
+        try std.testing.expectEqual(old.memory, live.memory);
+        try std.testing.expectEqual(old.offset, live.offset);
+
+        const before = allocator.getStats();
+        allocator.free(old);
+        try std.testing.expectEqual(before, allocator.getStats());
+        const next = try allocator.allocate(request(256), .cpu_to_gpu);
+        try std.testing.expect(next.offset >= live.offset + live.size);
+        allocator.free(next);
+        allocator.compact();
+        try std.testing.expect(fake.memorySize(live.memory) > 0);
+    }
+}
+
+test "ENG-8108 pooled allocation survives host memory running out" {
+    var host_failures: usize = 0;
+    for (0..8) |fail_index| {
+        fake.reset(.{});
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var allocator = testAllocator(host_only);
+        allocator.host_allocator = failing.allocator();
+        for ([_]u64{ 100, 256, 4096 }) |size| {
+            const alignment: u64 = if (size == 256) 256 else 4;
+            if (allocator.allocate(.{ .size = size, .alignment = alignment, .memory_type_bits = 1 }, .cpu_to_gpu)) |new| {
+                allocator.free(new);
+            } else |e| {
+                try std.testing.expectEqual(err.Error.OutOfHostMemory, e);
+                host_failures += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(u64, 0), allocator.getStats().current_allocated);
+        allocator.deinit();
+        try std.testing.expectEqual(@as(i32, 0), fake.state.memory_live);
+    }
+    try std.testing.expect(host_failures > 0);
 }
 
 test "ENG-8108 pooled alignment padding stays available" {

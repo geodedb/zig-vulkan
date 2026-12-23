@@ -1727,8 +1727,11 @@ test "ENG-8108 polling thread starts and stops" {
     var ctx = fake.bufferContext(std.testing.allocator, fake.memoryProperties(&.{.{ .device_local = true }}));
     var monitor = MemoryBudgetMonitor.initPolling(&ctx, .{ .poll_interval_ms = 1 });
     try monitor.startPolling();
-    while (monitor.total_checks.load(.monotonic) < 2) std.atomic.spinLoopHint();
+    // Generous, because the machine may be busy; normally this takes 1 ms.
+    var waited_ms: u32 = 0;
+    while (monitor.total_checks.load(.monotonic) < 2 and waited_ms < 30_000) : (waited_ms += 1) sleepMs(1);
     monitor.stopPolling();
+    try std.testing.expect(monitor.total_checks.load(.monotonic) >= 2);
     try std.testing.expectEqual(@as(?std.Thread, null), monitor.polling_thread);
 }
 

@@ -614,13 +614,16 @@ pub const PoolManager = struct {
 
 // Helper functions
 
-/// The alignment an offset needs so that a descriptor of any type in `usage`
-/// can point at it. Vulkan reports powers of two, so the largest one covers all.
+/// The alignment an offset needs so that a descriptor or buffer view of any type
+/// in `usage` can point at it. Vulkan reports powers of two, so the largest one covers all.
 fn offsetAlignment(ctx: *const Context, usage: types.BufferUsageFlags) u64 {
     const limits = &ctx.device_properties.limits;
     var alignment: u64 = 1;
     if (usage.storage_buffer) alignment = @max(alignment, limits.min_storage_buffer_offset_alignment);
     if (usage.uniform_buffer) alignment = @max(alignment, limits.min_uniform_buffer_offset_alignment);
+    if (usage.uniform_texel_buffer or usage.storage_texel_buffer) {
+        alignment = @max(alignment, limits.min_texel_buffer_offset_alignment);
+    }
     return alignment;
 }
 
@@ -813,6 +816,7 @@ test "ENG-8108 pool offsets meet the device's buffer offset alignments" {
     var ctx = fake.bufferContext(std.testing.allocator, host_and_device);
     ctx.device_properties.limits.min_storage_buffer_offset_alignment = 64;
     ctx.device_properties.limits.min_uniform_buffer_offset_alignment = 512;
+    ctx.device_properties.limits.min_texel_buffer_offset_alignment = 256;
     var manager = PoolManager.init(std.testing.allocator, &ctx);
     defer manager.deinit();
     for ([_]*RingBufferPool{ try manager.getStagingPool(), try manager.getStreamingPool() }) |ring| {
@@ -824,6 +828,8 @@ test "ENG-8108 pool offsets meet the device's buffer offset alignments" {
     const cases = [_]struct { usage: types.BufferUsageFlags, distance: u64 }{
         .{ .usage = .{ .storage_buffer = true }, .distance = 128 },
         .{ .usage = .{ .uniform_buffer = true }, .distance = 512 },
+        .{ .usage = .{ .uniform_texel_buffer = true }, .distance = 256 },
+        .{ .usage = .{ .storage_texel_buffer = true }, .distance = 256 },
         .{ .usage = .{ .transfer_src = true }, .distance = 100 },
     };
     for (cases) |case| {
