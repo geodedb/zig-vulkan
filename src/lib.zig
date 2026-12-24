@@ -391,12 +391,11 @@ pub const ProfileScope = compute.ProfileScope;
 
 // Async compute coordination
 pub const AsyncCoordinator = compute.AsyncCoordinator;
-pub const ResourceState = compute.ResourceState;
 pub const FrameSync = compute.FrameSync;
 pub const StreamBuffer = compute.StreamBuffer;
 pub const SyncManager = compute.SyncManager;
 pub const SyncPoint = compute.SyncPoint;
-pub const SyncEvent = compute.SyncEvent;
+pub const SyncMarker = compute.SyncMarker;
 pub const GpuEvent = compute.GpuEvent;
 
 // Compute graph (DAG-based scheduling)

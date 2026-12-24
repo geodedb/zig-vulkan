@@ -15,6 +15,7 @@ pub const extensions = @import("extensions.zig");
 pub const dispatch = @import("dispatch.zig");
 pub const profiling = @import("profiling.zig");
 pub const async_compute = @import("async_compute.zig");
+pub const sync_events = @import("sync_events.zig");
 pub const graph = @import("graph.zig");
 
 // Re-export main types
@@ -135,15 +136,15 @@ pub const ProfileScope = profiling.ProfileScope;
 
 // Async compute coordination
 pub const AsyncCoordinator = async_compute.AsyncCoordinator;
-pub const ResourceState = async_compute.ResourceState;
 pub const FrameSync = async_compute.FrameSync;
 pub const StreamBuffer = async_compute.StreamBuffer;
 pub const OperationType = async_compute.OperationType;
-pub const SyncManager = async_compute.SyncManager;
-pub const SyncPoint = async_compute.SyncPoint;
-pub const SyncEvent = async_compute.SyncEvent;
-pub const GpuEvent = async_compute.GpuEvent;
-pub const GpuEventBatch = async_compute.GpuEventBatch;
+pub const CoordinatorOptions = async_compute.CoordinatorOptions;
+pub const SyncMarker = async_compute.Marker;
+pub const SyncManager = sync_events.SyncManager;
+pub const SyncPoint = sync_events.SyncPoint;
+pub const GpuEvent = sync_events.GpuEvent;
+pub const GpuEventBatch = sync_events.GpuEventBatch;
 
 // Compute graph
 pub const ComputeGraph = graph.ComputeGraph;
