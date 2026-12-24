@@ -17,6 +17,7 @@ pub const profiling = @import("profiling.zig");
 pub const async_compute = @import("async_compute.zig");
 pub const sync_events = @import("sync_events.zig");
 pub const graph = @import("graph.zig");
+pub const hot_pipeline = @import("hot_pipeline.zig");
 
 // Re-export main types
 pub const Context = context.Context;
@@ -52,8 +53,8 @@ pub const updateDescriptorSetAdvanced = pipeline.updateDescriptorSetAdvanced;
 pub const DescriptorBufferBinding = pipeline.DescriptorBufferBinding;
 pub const MAX_DESCRIPTOR_BINDINGS = pipeline.MAX_DESCRIPTOR_BINDINGS;
 pub const validateSpirvDetailed = pipeline.validateSpirvDetailed;
-pub const HotReloadablePipeline = pipeline.HotReloadablePipeline;
-pub const HotReloadConfig = pipeline.HotReloadConfig;
+pub const HotReloadablePipeline = hot_pipeline.HotReloadablePipeline;
+pub const HotReloadConfig = hot_pipeline.HotReloadConfig;
 
 // Compute dispatch helpers
 pub const ComputeDispatcher = dispatch.ComputeDispatcher;
