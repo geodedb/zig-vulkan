@@ -1951,7 +1951,10 @@ test "query extension capabilities" {
         return;
     }
 
-    var ctx = vulkan.Context.init(std.testing.allocator, .{}) catch |e| {
+    var ctx = vulkan.Context.init(std.testing.allocator, .{
+        // Subgroup properties are part of Vulkan 1.1.
+        .min_api_version = vulkan.vk.API_VERSION_1_1,
+    }) catch |e| {
         if (e == vulkan.Error.NoDevices or e == vulkan.Error.NoComputeQueue) {
             std.debug.print("\nNo compute-capable devices found - skipping\n", .{});
             return;

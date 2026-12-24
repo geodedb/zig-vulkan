@@ -516,7 +516,9 @@ Common errors:
 
 ## Extension Capabilities
 
-Query device capabilities:
+Query device capabilities. Create the context with
+`.min_api_version = vulkan.vk.API_VERSION_1_1`, because the subgroup properties
+are not part of Vulkan 1.0:
 
 ```zig
 const caps = vulkan.queryAllCapabilities(&ctx, allocator);
