@@ -80,7 +80,18 @@ pub fn create(
     return .{ .handle = handle, .dispatch = dispatch };
 }
 
-/// Create a logical device with one queue and load its function table.
+pub const DeviceRequest = struct {
+    /// Families that get one queue each, without repetition.
+    queue_families: []const u32,
+    extensions: []const [*:0]const u8 = &.{},
+    features: ?*const types.PhysicalDeviceFeatures = null,
+    p_next: ?*const anyopaque = null,
+
+    pub const max_queue_families = 8;
+};
+
+/// Create a logical device and load its function table. Returns
+/// ExtensionNotPresent when the device lacks a requested extension.
 ///
 /// A device that offers VK_KHR_portability_subset must have it enabled
 /// (VUID-VkDeviceCreateInfo-pProperties-04451).
@@ -89,23 +100,37 @@ pub fn createDevice(
     base: loader.BaseLoader,
     instance: Instance,
     physical_device: types.PhysicalDevice,
-    queue_family: u32,
+    request: DeviceRequest,
 ) err.Error!Device {
+    std.debug.assert(request.queue_families.len <= DeviceRequest.max_queue_families);
     const offered = try instance.dispatch.enumerateDeviceExtensionProperties(physical_device, allocator);
     defer allocator.free(offered);
-    const extensions: []const [*:0]const u8 = if (hasExtension(offered, portability_subset)) &.{portability_subset} else &.{};
+    var extensions = std.ArrayListUnmanaged([*:0]const u8).empty;
+    defer extensions.deinit(allocator);
+    for (request.extensions) |extension| {
+        if (!hasExtension(offered, std.mem.span(extension))) return err.Error.ExtensionNotPresent;
+        extensions.append(allocator, extension) catch return err.Error.OutOfHostMemory;
+    }
+    if (hasExtension(offered, portability_subset)) {
+        extensions.append(allocator, portability_subset) catch return err.Error.OutOfHostMemory;
+    }
 
     const queue_priorities = [_]f32{1.0};
-    const queue_create_info = types.DeviceQueueCreateInfo{
-        .queue_family_index = queue_family,
-        .queue_count = 1,
-        .p_queue_priorities = &queue_priorities,
-    };
+    var queue_infos: [DeviceRequest.max_queue_families]types.DeviceQueueCreateInfo = undefined;
+    for (request.queue_families, 0..) |family, i| {
+        queue_infos[i] = .{
+            .queue_family_index = family,
+            .queue_count = 1,
+            .p_queue_priorities = &queue_priorities,
+        };
+    }
     const handle = try instance.dispatch.createDevice(physical_device, &.{
-        .queue_create_info_count = 1,
-        .p_queue_create_infos = @ptrCast(&queue_create_info),
-        .enabled_extension_count = @intCast(extensions.len),
-        .pp_enabled_extension_names = if (extensions.len > 0) extensions.ptr else null,
+        .p_next = request.p_next,
+        .queue_create_info_count = @intCast(request.queue_families.len),
+        .p_queue_create_infos = &queue_infos,
+        .enabled_extension_count = @intCast(extensions.items.len),
+        .pp_enabled_extension_names = if (extensions.items.len > 0) extensions.items.ptr else null,
+        .p_enabled_features = request.features,
     });
     const dispatch = loader.DeviceDispatch.load(instance.dispatch, handle) catch {
         const destroy: @FieldType(loader.DeviceDispatch, "vkDestroyDevice") = @ptrCast(base.getInstanceProcAddr(instance.handle, "vkDestroyDevice"));
@@ -154,7 +179,7 @@ test "ENG-8108 device is destroyed when its function table cannot be loaded" {
 
     try std.testing.expectError(
         err.Error.FunctionNotFound,
-        createDevice(std.testing.allocator, base, instance, fake.fakeHandle(types.PhysicalDevice, 0x3000), 0),
+        createDevice(std.testing.allocator, base, instance, fake.fakeHandle(types.PhysicalDevice, 0x3000), .{ .queue_families = &.{0} }),
     );
     try std.testing.expectEqual(@as(u32, 1), fake.state.devices_created);
     try std.testing.expectEqual(@as(i32, 0), fake.state.devices_live);

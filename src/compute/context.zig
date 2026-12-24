@@ -38,6 +38,8 @@ const loader = @import("../vk/loader.zig");
 const err = @import("../vk/error.zig");
 const mem_alloc = @import("../util/allocator.zig");
 const vk_instance = @import("instance.zig");
+const device_features = @import("device_features.zig");
+pub const DeviceFeatures = device_features.DeviceFeatures;
 const observability = @import("observability");
 
 /// Debug statistics collected during context lifetime
@@ -111,6 +113,8 @@ pub const Options = struct {
     enable_timestamps: bool = false,
     /// Minimum Vulkan API version required
     min_api_version: u32 = types.API_VERSION_1_0,
+    /// Device features to enable beyond those that every device has
+    features: DeviceFeatures = .{},
     /// Custom log function (defaults to std.log)
     log_fn: ?LogFn = null,
     /// Debug severity filter (only used when enable_debug_utils is true)
@@ -229,7 +233,14 @@ pub const Context = struct {
     compute_queue: types.Queue,
     compute_queue_family: u32,
 
-    // Optional transfer queue (if available on separate queue family)
+    /// The Vulkan version that the instance was created for. Functions of a
+    /// later version must not be used, even on a device that has them; see
+    /// `supportsApiVersion`.
+    api_version: u32 = types.API_VERSION_1_0,
+
+    // Queues of further families, with `Options.features.dedicated_queues` on
+    // a device that has such families
+    async_compute_queue_family: ?u32 = null,
     transfer_queue: ?types.Queue = null,
     transfer_queue_family: ?u32 = null,
     has_async_transfer: bool = false,
@@ -448,7 +459,8 @@ pub const Context = struct {
 
         // Check instance version
         const inst_version = global.enumerateInstanceVersion() orelse types.API_VERSION_1_0;
-        if (inst_version < options.min_api_version) {
+        const wanted_version = @max(options.min_api_version, options.features.apiVersion());
+        if (inst_version < wanted_version) {
             return err.Error.IncompatibleDriver;
         }
 
@@ -472,7 +484,7 @@ pub const Context = struct {
             .application_version = options.app_version,
             .p_engine_name = "zig-vulkan-compute",
             .engine_version = types.makeApiVersion(0, 0, 1, 0),
-            .api_version = options.min_api_version,
+            .api_version = wanted_version,
         };
 
         const created = try vk_instance.create(allocator, base, global, .{
@@ -580,14 +592,26 @@ pub const Context = struct {
         }
 
         // Create logical device
-        const created_device = try vk_instance.createDevice(allocator, base, created, physical_device, selected_queue_family);
-        const device = created_device.handle;
-        const dev_dispatch = created_device.dispatch;
+        const created_device = try device_features.createDevice(allocator, base, created, .{
+            .physical_device = physical_device,
+            .compute_family = selected_queue_family,
+            .api_version = wanted_version,
+            .features = options.features,
+        });
+        const device = created_device.device.handle;
+        const dev_dispatch = created_device.device.dispatch;
         errdefer dev_dispatch.vkDestroyDevice.?(device, null);
 
         // Get compute queue
         var compute_queue: types.Queue = undefined;
         dev_dispatch.vkGetDeviceQueue.?(device, selected_queue_family, 0, &compute_queue);
+        const extra = created_device.families;
+        var transfer_queue: ?types.Queue = null;
+        if (extra.transfer) |family| {
+            var queue: types.Queue = undefined;
+            dev_dispatch.vkGetDeviceQueue.?(device, family, 0, &queue);
+            transfer_queue = queue;
+        }
 
         // Create command pool
         const pool_info = types.CommandPoolCreateInfo{
@@ -616,6 +640,11 @@ pub const Context = struct {
             .device = device,
             .compute_queue = compute_queue,
             .compute_queue_family = selected_queue_family,
+            .api_version = wanted_version,
+            .async_compute_queue_family = extra.async_compute,
+            .transfer_queue = transfer_queue,
+            .transfer_queue_family = extra.transfer,
+            .has_async_transfer = extra.transfer != null,
             .device_properties = device_properties,
             .memory_properties = memory_properties,
             .command_pool = command_pool,
@@ -687,6 +716,12 @@ pub const Context = struct {
     /// Get cached physical device properties
     pub fn getPhysicalDeviceProperties(self: Self) types.PhysicalDeviceProperties {
         return self.device_properties;
+    }
+
+    /// Whether functions of this Vulkan version may be used: both the version
+    /// that the context asked for and that of the device must reach it.
+    pub fn supportsApiVersion(self: Self, version: u32) bool {
+        return @min(self.api_version, self.device_properties.api_version) >= version;
     }
 
     /// Get timestamp period in nanoseconds per tick

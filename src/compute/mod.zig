@@ -20,6 +20,7 @@ pub const graph = @import("graph.zig");
 // Re-export main types
 pub const Context = context.Context;
 pub const Options = context.Options;
+pub const DeviceFeatures = context.DeviceFeatures;
 pub const ProbeResult = context.ProbeResult;
 pub const DeviceInfo = context.DeviceInfo;
 pub const DebugStats = context.DebugStats;

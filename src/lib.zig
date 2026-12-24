@@ -218,6 +218,7 @@ pub const probe = compute.Context.probe;
 // Main types
 pub const Context = compute.Context;
 pub const Options = compute.Options;
+pub const DeviceFeatures = compute.DeviceFeatures;
 pub const ProbeResult = compute.ProbeResult;
 pub const DeviceInfo = compute.DeviceInfo;
 
