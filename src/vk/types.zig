@@ -167,6 +167,7 @@ pub const StructureType = enum(i32) {
     debug_utils_messenger_callback_data_ext = 1000128003,
     submit_info_2 = 1000314004,
     // Timeline semaphores (Vulkan 1.2)
+    physical_device_timeline_semaphore_features = 1000207000,
     semaphore_type_create_info = 1000207002,
     timeline_semaphore_submit_info = 1000207003,
     semaphore_wait_info = 1000207004,
@@ -193,18 +194,18 @@ pub const StructureType = enum(i32) {
     physical_device_acceleration_structure_features_khr = 1000150013,
     physical_device_acceleration_structure_properties_khr = 1000150014,
     // Video (VK_KHR_video_queue)
-    video_session_create_info_khr = 1000023001,
-    video_session_parameters_create_info_khr = 1000023002,
-    video_begin_coding_info_khr = 1000023004,
-    video_end_coding_info_khr = 1000023005,
-    video_coding_control_info_khr = 1000023006,
+    video_session_create_info_khr = 1000023005,
+    video_session_parameters_create_info_khr = 1000023006,
+    video_begin_coding_info_khr = 1000023008,
+    video_end_coding_info_khr = 1000023009,
+    video_coding_control_info_khr = 1000023010,
     physical_device_video_format_info_khr = 1000023014,
     video_format_properties_khr = 1000023015,
     queue_family_video_properties_khr = 1000023012,
     // Cooperative matrices (VK_KHR_cooperative_matrix)
     physical_device_cooperative_matrix_features_khr = 1000506000,
-    physical_device_cooperative_matrix_properties_khr = 1000506001,
-    cooperative_matrix_properties_khr = 1000506002,
+    cooperative_matrix_properties_khr = 1000506001,
+    physical_device_cooperative_matrix_properties_khr = 1000506002,
     // Memory budget (VK_EXT_memory_budget)
     physical_device_memory_budget_properties_ext = 1000237000,
     physical_device_memory_properties_2 = 1000059006,
@@ -561,9 +562,14 @@ pub const ShaderStageFlags = packed struct(u32) {
     geometry: bool = false,
     fragment: bool = false,
     compute: bool = false,
-    all_graphics: bool = false,
-    all: bool = false,
+    task_ext: bool = false,
+    mesh_ext: bool = false,
     _padding: u24 = 0,
+
+    /// VK_SHADER_STAGE_ALL_GRAPHICS
+    pub const all_graphics: ShaderStageFlags = @bitCast(@as(u32, 0x1f));
+    /// VK_SHADER_STAGE_ALL
+    pub const all: ShaderStageFlags = @bitCast(@as(u32, 0x7fffffff));
 };
 
 pub const PipelineShaderStageCreateInfo = extern struct {
@@ -876,8 +882,8 @@ pub const ImageAspectFlags = packed struct(u32) {
 
 pub const DependencyFlags = packed struct(u32) {
     by_region: bool = false,
-    device_group: bool = false,
     view_local: bool = false,
+    device_group: bool = false,
     _padding: u29 = 0,
 };
 
@@ -922,6 +928,11 @@ pub const QueryPoolCreateInfo = extern struct {
     query_type: QueryType,
     query_count: u32,
     pipeline_statistics: u32 = 0,
+};
+
+pub const QueryControlFlags = packed struct(u32) {
+    precise: bool = false,
+    _padding: u31 = 0,
 };
 
 pub const QueryResultFlags = packed struct(u32) {
@@ -1104,6 +1115,13 @@ pub const SpecializationInfo = extern struct {
 pub const SemaphoreType = enum(u32) {
     binary = 0,
     timeline = 1,
+};
+
+/// Timeline semaphore feature (VkPhysicalDeviceTimelineSemaphoreFeatures)
+pub const PhysicalDeviceTimelineSemaphoreFeatures = extern struct {
+    s_type: StructureType = .physical_device_timeline_semaphore_features,
+    p_next: ?*anyopaque = null,
+    timeline_semaphore: u32 = 0,
 };
 
 /// Semaphore type create info (VkSemaphoreTypeCreateInfo)
@@ -1406,7 +1424,6 @@ pub const PhysicalDeviceDescriptorIndexingFeatures = extern struct {
     descriptor_binding_storage_buffer_update_after_bind: u32 = 0,
     descriptor_binding_uniform_texel_buffer_update_after_bind: u32 = 0,
     descriptor_binding_storage_texel_buffer_update_after_bind: u32 = 0,
-    descriptor_binding_update_after_bind_pool: u32 = 0,
     descriptor_binding_update_unused_while_pending: u32 = 0,
     descriptor_binding_partially_bound: u32 = 0,
     descriptor_binding_variable_descriptor_count: u32 = 0,
@@ -1564,13 +1581,13 @@ pub const TraceRaysIndirectCommandKHR = extern struct {
 
 /// Video codec operation flags
 pub const VideoCodecOperationFlagsKHR = packed struct(u32) {
-    none: bool = false,
-    encode_h264: bool = false,
-    encode_h265: bool = false,
     decode_h264: bool = false,
     decode_h265: bool = false,
     decode_av1: bool = false,
-    _padding: u26 = 0,
+    _reserved: u13 = 0,
+    encode_h264: bool = false,
+    encode_h265: bool = false,
+    _padding: u14 = 0,
 };
 
 /// Video session KHR handle
@@ -1590,7 +1607,7 @@ pub const QueueFamilyVideoPropertiesKHR = extern struct {
 pub const VideoCodingControlFlagsKHR = packed struct(u32) {
     reset: bool = false,
     encode_rate_control: bool = false,
-    encode_rate_control_layer: bool = false,
+    encode_quality_level: bool = false,
     _padding: u29 = 0,
 };
 
@@ -1686,3 +1703,28 @@ pub const PhysicalDevicePushDescriptorPropertiesKHR = extern struct {
     /// Maximum number of push descriptors
     max_push_descriptors: u32 = 0,
 };
+
+test "ENG-8270 constants match the Vulkan registry" {
+    const bits = struct {
+        fn of(flags: anytype) u32 {
+            return @bitCast(flags);
+        }
+    }.of;
+    try std.testing.expectEqual(0x4, bits(DependencyFlags{ .device_group = true }));
+    try std.testing.expectEqual(0x2, bits(DependencyFlags{ .view_local = true }));
+    try std.testing.expectEqual(0x1, bits(VideoCodecOperationFlagsKHR{ .decode_h264 = true }));
+    try std.testing.expectEqual(0x4, bits(VideoCodecOperationFlagsKHR{ .decode_av1 = true }));
+    try std.testing.expectEqual(0x10000, bits(VideoCodecOperationFlagsKHR{ .encode_h264 = true }));
+    try std.testing.expectEqual(0x20000, bits(VideoCodecOperationFlagsKHR{ .encode_h265 = true }));
+    try std.testing.expectEqual(0x80, bits(ShaderStageFlags{ .mesh_ext = true }));
+    try std.testing.expectEqual(0x1f, bits(ShaderStageFlags.all_graphics));
+    try std.testing.expectEqual(1000506001, @intFromEnum(StructureType.cooperative_matrix_properties_khr));
+    try std.testing.expectEqual(1000023005, @intFromEnum(StructureType.video_session_create_info_khr));
+}
+
+test "ENG-8270 descriptor indexing features have the size and order of the C struct" {
+    const Features = PhysicalDeviceDescriptorIndexingFeatures;
+    // sType, pNext and 20 VkBool32.
+    try std.testing.expectEqual(96, @sizeOf(Features));
+    try std.testing.expectEqual(92, @offsetOf(Features, "runtime_descriptor_array"));
+}

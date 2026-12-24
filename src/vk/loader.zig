@@ -273,6 +273,10 @@ pub const InstanceDispatch = struct {
     vkCmdBeginDebugUtilsLabelEXT: ?PfnCmdBeginDebugUtilsLabelEXT = null,
     vkCmdEndDebugUtilsLabelEXT: ?PfnCmdEndDebugUtilsLabelEXT = null,
     vkCmdInsertDebugUtilsLabelEXT: ?PfnCmdInsertDebugUtilsLabelEXT = null,
+    vkSetDebugUtilsObjectTagEXT: ?PfnSetDebugUtilsObjectTagEXT = null,
+    vkQueueBeginDebugUtilsLabelEXT: ?PfnQueueBeginDebugUtilsLabelEXT = null,
+    vkQueueEndDebugUtilsLabelEXT: ?PfnQueueEndDebugUtilsLabelEXT = null,
+    vkQueueInsertDebugUtilsLabelEXT: ?PfnQueueInsertDebugUtilsLabelEXT = null,
 
     // Vulkan 1.1+ properties/features query (optional, for extensions)
     vkGetPhysicalDeviceProperties2: ?PfnGetPhysicalDeviceProperties2 = null,
@@ -299,6 +303,10 @@ pub const InstanceDispatch = struct {
     pub const PfnCmdBeginDebugUtilsLabelEXT = *const fn (types.CommandBuffer, *const types.DebugUtilsLabelEXT) callconv(.c) void;
     pub const PfnCmdEndDebugUtilsLabelEXT = *const fn (types.CommandBuffer) callconv(.c) void;
     pub const PfnCmdInsertDebugUtilsLabelEXT = *const fn (types.CommandBuffer, *const types.DebugUtilsLabelEXT) callconv(.c) void;
+    pub const PfnSetDebugUtilsObjectTagEXT = *const fn (types.Device, *const types.DebugUtilsObjectTagInfoEXT) callconv(.c) types.Result;
+    pub const PfnQueueBeginDebugUtilsLabelEXT = *const fn (types.Queue, *const types.DebugUtilsLabelEXT) callconv(.c) void;
+    pub const PfnQueueEndDebugUtilsLabelEXT = *const fn (types.Queue) callconv(.c) void;
+    pub const PfnQueueInsertDebugUtilsLabelEXT = *const fn (types.Queue, *const types.DebugUtilsLabelEXT) callconv(.c) void;
     pub const PfnGetPhysicalDeviceProperties2 = *const fn (types.PhysicalDevice, *types.PhysicalDeviceProperties2) callconv(.c) void;
     pub const PfnGetPhysicalDeviceFeatures2 = *const fn (types.PhysicalDevice, *types.PhysicalDeviceFeatures2) callconv(.c) void;
     pub const PfnGetPhysicalDeviceMemoryProperties2 = *const fn (types.PhysicalDevice, *types.PhysicalDeviceMemoryProperties2) callconv(.c) void;
@@ -342,6 +350,11 @@ pub const InstanceDispatch = struct {
         self.vkCmdBeginDebugUtilsLabelEXT = @ptrCast(base.getInstanceProcAddr(instance, "vkCmdBeginDebugUtilsLabelEXT"));
         self.vkCmdEndDebugUtilsLabelEXT = @ptrCast(base.getInstanceProcAddr(instance, "vkCmdEndDebugUtilsLabelEXT"));
         self.vkCmdInsertDebugUtilsLabelEXT = @ptrCast(base.getInstanceProcAddr(instance, "vkCmdInsertDebugUtilsLabelEXT"));
+
+        self.vkSetDebugUtilsObjectTagEXT = @ptrCast(base.getInstanceProcAddr(instance, "vkSetDebugUtilsObjectTagEXT"));
+        self.vkQueueBeginDebugUtilsLabelEXT = @ptrCast(base.getInstanceProcAddr(instance, "vkQueueBeginDebugUtilsLabelEXT"));
+        self.vkQueueEndDebugUtilsLabelEXT = @ptrCast(base.getInstanceProcAddr(instance, "vkQueueEndDebugUtilsLabelEXT"));
+        self.vkQueueInsertDebugUtilsLabelEXT = @ptrCast(base.getInstanceProcAddr(instance, "vkQueueInsertDebugUtilsLabelEXT"));
 
         // Vulkan 1.1+ functions (optional, needed for extension queries)
         self.vkGetPhysicalDeviceProperties2 = @ptrCast(base.getInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2"));
@@ -523,6 +536,8 @@ pub const DeviceDispatch = struct {
     vkCmdPushConstants: ?*const fn (types.CommandBuffer, types.PipelineLayout, types.ShaderStageFlags, u32, u32, *const anyopaque) callconv(.c) void = null,
     vkCmdWriteTimestamp: ?*const fn (types.CommandBuffer, types.PipelineStageFlags, types.QueryPool, u32) callconv(.c) void = null,
     vkCmdResetQueryPool: ?*const fn (types.CommandBuffer, types.QueryPool, u32, u32) callconv(.c) void = null,
+    vkCmdBeginQuery: ?*const fn (types.CommandBuffer, types.QueryPool, u32, types.QueryControlFlags) callconv(.c) void = null,
+    vkCmdEndQuery: ?*const fn (types.CommandBuffer, types.QueryPool, u32) callconv(.c) void = null,
 
     // Synchronization
     vkCreateFence: ?*const fn (types.Device, *const types.FenceCreateInfo, ?*const anyopaque, *types.Fence) callconv(.c) types.Result = null,
@@ -562,6 +577,14 @@ pub const DeviceDispatch = struct {
     vkFreeDescriptorSets: ?*const fn (types.Device, types.DescriptorPool, u32, [*]const types.DescriptorSet) callconv(.c) types.Result = null,
     vkUpdateDescriptorSets: ?*const fn (types.Device, u32, [*]const types.WriteDescriptorSet, u32, ?[*]const types.CopyDescriptorSet) callconv(.c) void = null,
 
+    // Descriptor update templates (Vulkan 1.1+)
+    vkCreateDescriptorUpdateTemplate: ?*const fn (types.Device, *const types.DescriptorUpdateTemplateCreateInfo, ?*const anyopaque, *types.DescriptorUpdateTemplate) callconv(.c) types.Result = null,
+    vkDestroyDescriptorUpdateTemplate: ?*const fn (types.Device, types.DescriptorUpdateTemplate, ?*const anyopaque) callconv(.c) void = null,
+    vkUpdateDescriptorSetWithTemplate: ?*const fn (types.Device, types.DescriptorSet, types.DescriptorUpdateTemplate, *const anyopaque) callconv(.c) void = null,
+
+    // VK_KHR_push_descriptor (optional)
+    vkCmdPushDescriptorSetKHR: ?*const fn (types.CommandBuffer, types.PipelineBindPoint, types.PipelineLayout, u32, u32, [*]const types.WriteDescriptorSet) callconv(.c) void = null,
+
     // Pipelines
     vkCreateShaderModule: ?*const fn (types.Device, *const types.ShaderModuleCreateInfo, ?*const anyopaque, *types.ShaderModule) callconv(.c) types.Result = null,
     vkDestroyShaderModule: ?*const fn (types.Device, types.ShaderModule, ?*const anyopaque) callconv(.c) void = null,
@@ -572,6 +595,7 @@ pub const DeviceDispatch = struct {
     vkCreatePipelineCache: ?*const fn (types.Device, *const types.PipelineCacheCreateInfo, ?*const anyopaque, *types.PipelineCache) callconv(.c) types.Result = null,
     vkDestroyPipelineCache: ?*const fn (types.Device, types.PipelineCache, ?*const anyopaque) callconv(.c) void = null,
     vkGetPipelineCacheData: ?*const fn (types.Device, types.PipelineCache, *usize, ?*anyopaque) callconv(.c) types.Result = null,
+    vkMergePipelineCaches: ?*const fn (types.Device, types.PipelineCache, u32, [*]const types.PipelineCache) callconv(.c) types.Result = null,
 
     // Query pools
     vkCreateQueryPool: ?*const fn (types.Device, *const types.QueryPoolCreateInfo, ?*const anyopaque, *types.QueryPool) callconv(.c) types.Result = null,
@@ -634,6 +658,8 @@ pub const DeviceDispatch = struct {
         self.vkCmdPushConstants = @ptrCast(loader.get(get_proc, device, "vkCmdPushConstants"));
         self.vkCmdWriteTimestamp = @ptrCast(loader.get(get_proc, device, "vkCmdWriteTimestamp"));
         self.vkCmdResetQueryPool = @ptrCast(loader.get(get_proc, device, "vkCmdResetQueryPool"));
+        self.vkCmdBeginQuery = @ptrCast(loader.get(get_proc, device, "vkCmdBeginQuery"));
+        self.vkCmdEndQuery = @ptrCast(loader.get(get_proc, device, "vkCmdEndQuery"));
 
         // Synchronization
         self.vkCreateFence = @ptrCast(loader.get(get_proc, device, "vkCreateFence"));
@@ -672,6 +698,10 @@ pub const DeviceDispatch = struct {
         self.vkAllocateDescriptorSets = @ptrCast(loader.get(get_proc, device, "vkAllocateDescriptorSets"));
         self.vkFreeDescriptorSets = @ptrCast(loader.get(get_proc, device, "vkFreeDescriptorSets"));
         self.vkUpdateDescriptorSets = @ptrCast(loader.get(get_proc, device, "vkUpdateDescriptorSets"));
+        self.vkCreateDescriptorUpdateTemplate = @ptrCast(loader.get(get_proc, device, "vkCreateDescriptorUpdateTemplate"));
+        self.vkDestroyDescriptorUpdateTemplate = @ptrCast(loader.get(get_proc, device, "vkDestroyDescriptorUpdateTemplate"));
+        self.vkUpdateDescriptorSetWithTemplate = @ptrCast(loader.get(get_proc, device, "vkUpdateDescriptorSetWithTemplate"));
+        self.vkCmdPushDescriptorSetKHR = @ptrCast(loader.get(get_proc, device, "vkCmdPushDescriptorSetKHR"));
 
         // Pipelines
         self.vkCreateShaderModule = @ptrCast(loader.get(get_proc, device, "vkCreateShaderModule"));
@@ -683,6 +713,7 @@ pub const DeviceDispatch = struct {
         self.vkCreatePipelineCache = @ptrCast(loader.get(get_proc, device, "vkCreatePipelineCache"));
         self.vkDestroyPipelineCache = @ptrCast(loader.get(get_proc, device, "vkDestroyPipelineCache"));
         self.vkGetPipelineCacheData = @ptrCast(loader.get(get_proc, device, "vkGetPipelineCacheData"));
+        self.vkMergePipelineCaches = @ptrCast(loader.get(get_proc, device, "vkMergePipelineCaches"));
 
         // Query pools
         self.vkCreateQueryPool = @ptrCast(loader.get(get_proc, device, "vkCreateQueryPool"));
