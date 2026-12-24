@@ -12,9 +12,11 @@
 //! This module enables parallel processing of Vulkan CPU-side operations
 //! using the devnw thread-pool. Each parallel function fans out independent
 //! work items as a flat batch of tasks (up to MAX_CHUNKS chunks) via
-//! submitBatch + WaitGroup, then waits for completion.  If the pool is not
-//! available or submission fails the operation falls back to sequential
-//! execution on the caller's thread.
+//! submitBatch + WaitGroup, then waits for completion. The caller's thread runs
+//! the chunks that the pool has no place for, which can be all of them.
+//!
+//! The functions passed in run on several threads at once. They must not use
+//! this module themselves: they would wait for the pool on one of its threads.
 //!
 //! ## Build Configuration
 //!
@@ -100,6 +102,65 @@ pub fn deinitPool() void {
 }
 
 // ============================================================================
+// Fan-out
+// ============================================================================
+
+/// Sets each result to `operation.run` of the item at the same place. With fewer
+/// than `min_parallel` items this thread does all the work, otherwise the pool
+/// and this thread do. Returns when every result is written.
+fn forEach(
+    comptime Item: type,
+    comptime Result: type,
+    items: []const Item,
+    results: []Result,
+    min_parallel: usize,
+    operation: anytype,
+) void {
+    std.debug.assert(items.len == results.len);
+    const Chunk = struct {
+        items: []const Item,
+        results: []Result,
+        operation: @TypeOf(operation),
+
+        fn process(self: @This()) void {
+            for (self.items, self.results) |item, *result| result.* = self.operation.run(item);
+        }
+
+        fn task(raw: *anyopaque, _: *tp.TaskContext) void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            self.process();
+        }
+    };
+    if (items.len < min_parallel) {
+        return (Chunk{ .items = items, .results = results, .operation = operation }).process();
+    }
+
+    const count = @min(items.len, MAX_CHUNKS);
+    var chunks: [MAX_CHUNKS]Chunk = undefined;
+    var batch: [MAX_CHUNKS]tp.BatchTask = undefined;
+    for (chunks[0..count], batch[0..count], 0..) |*chunk, *task, i| {
+        const start = chunkStart(items.len, count, i);
+        const end = chunkStart(items.len, count, i + 1);
+        chunk.* = .{ .items = items[start..end], .results = results[start..end], .operation = operation };
+        task.* = .{ .task_fn = &Chunk.task, .ctx = @ptrCast(chunk) };
+    }
+
+    const pool = getPool();
+    var wg = pool.waitGroup();
+    // A full pool takes only the first tasks, without an error. With an error it
+    // has taken none.
+    const submitted = if (pool.submitBatch(batch[0..count], .{ .wait_group = &wg })) |result| result.submitted else |_| 0;
+    for (chunks[submitted..count]) |chunk| chunk.process();
+    wg.wait();
+}
+
+/// Where chunk `i` of `count` starts. The sizes of the chunks differ by at most
+/// one item.
+fn chunkStart(len: usize, count: usize, i: usize) usize {
+    return i * (len / count) + @min(i, len % count);
+}
+
+// ============================================================================
 // Parallel Shader Variant Precompilation
 // ============================================================================
 
@@ -119,21 +180,6 @@ pub const ShaderCompileResult = struct {
 /// Shader compiler function type
 pub const ShaderCompiler = *const fn (variant: []const SpecValue, allocator: std.mem.Allocator) ShaderCompileResult;
 
-/// Per-chunk context for parallel shader compilation
-const ShaderChunkCtx = struct {
-    variants: []const []const SpecValue,
-    results: []ShaderCompileResult,
-    compiler: ShaderCompiler,
-    allocator: std.mem.Allocator,
-};
-
-fn shaderChunkTask(raw: *anyopaque, _: *tp.TaskContext) void {
-    const ctx: *ShaderChunkCtx = @ptrCast(@alignCast(raw));
-    for (ctx.variants, 0..) |variant, i| {
-        ctx.results[i] = ctx.compiler(variant, ctx.allocator);
-    }
-}
-
 /// Precompile multiple shader variants in parallel.
 ///
 /// Each shader variant compilation is independent, enabling
@@ -152,43 +198,15 @@ pub fn parallelShaderPrecompile(
     results: []ShaderCompileResult,
     compiler: ShaderCompiler,
 ) void {
-    std.debug.assert(variants.len == results.len);
+    const Compile = struct {
+        compiler: ShaderCompiler,
+        allocator: std.mem.Allocator,
 
-    if (variants.len < 2) {
-        for (variants, 0..) |variant, i| {
-            results[i] = compiler(variant, allocator);
+        fn run(self: @This(), variant: []const SpecValue) ShaderCompileResult {
+            return self.compiler(variant, self.allocator);
         }
-        return;
-    }
-
-    const n_chunks = @min(variants.len, MAX_CHUNKS);
-    var chunk_ctxs: [MAX_CHUNKS]ShaderChunkCtx = undefined;
-    var batch: [MAX_CHUNKS]tp.BatchTask = undefined;
-
-    const chunk_size = variants.len / n_chunks;
-    var offset: usize = 0;
-    var n: usize = 0;
-    while (n < n_chunks and offset < variants.len) : (n += 1) {
-        const end = if (n == n_chunks - 1) variants.len else offset + chunk_size;
-        chunk_ctxs[n] = .{
-            .variants = variants[offset..end],
-            .results = results[offset..end],
-            .compiler = compiler,
-            .allocator = allocator,
-        };
-        batch[n] = .{ .task_fn = shaderChunkTask, .ctx = &chunk_ctxs[n] };
-        offset = end;
-    }
-
-    var wg = getPool().waitGroup();
-    _ = getPool().submitBatch(batch[0..n], .{ .wait_group = &wg }) catch {
-        // Submission failed — fall back to sequential execution.
-        for (variants, 0..) |variant, i| {
-            results[i] = compiler(variant, allocator);
-        }
-        return;
     };
-    wg.wait();
+    forEach([]const SpecValue, ShaderCompileResult, variants, results, 2, Compile{ .compiler = compiler, .allocator = allocator });
 }
 
 // ============================================================================
@@ -212,21 +230,6 @@ pub const ContextCreateResult = struct {
 /// Context creator function type
 pub const ContextCreator = *const fn (device: DeviceInfo, allocator: std.mem.Allocator) ContextCreateResult;
 
-/// Per-chunk context for parallel device context creation
-const ContextChunkCtx = struct {
-    devices: []const DeviceInfo,
-    results: []ContextCreateResult,
-    creator: ContextCreator,
-    allocator: std.mem.Allocator,
-};
-
-fn contextChunkTask(raw: *anyopaque, _: *tp.TaskContext) void {
-    const ctx: *ContextChunkCtx = @ptrCast(@alignCast(raw));
-    for (ctx.devices, 0..) |device, i| {
-        ctx.results[i] = ctx.creator(device, ctx.allocator);
-    }
-}
-
 /// Create contexts for multiple GPU devices in parallel.
 ///
 /// Each device context creation is independent, enabling
@@ -245,42 +248,15 @@ pub fn parallelContextCreate(
     results: []ContextCreateResult,
     creator: ContextCreator,
 ) void {
-    std.debug.assert(devices.len == results.len);
+    const Create = struct {
+        creator: ContextCreator,
+        allocator: std.mem.Allocator,
 
-    if (devices.len < 2) {
-        for (devices, 0..) |device, i| {
-            results[i] = creator(device, allocator);
+        fn run(self: @This(), device: DeviceInfo) ContextCreateResult {
+            return self.creator(device, self.allocator);
         }
-        return;
-    }
-
-    const n_chunks = @min(devices.len, MAX_CHUNKS);
-    var chunk_ctxs: [MAX_CHUNKS]ContextChunkCtx = undefined;
-    var batch: [MAX_CHUNKS]tp.BatchTask = undefined;
-
-    const chunk_size = devices.len / n_chunks;
-    var offset: usize = 0;
-    var n: usize = 0;
-    while (n < n_chunks and offset < devices.len) : (n += 1) {
-        const end = if (n == n_chunks - 1) devices.len else offset + chunk_size;
-        chunk_ctxs[n] = .{
-            .devices = devices[offset..end],
-            .results = results[offset..end],
-            .creator = creator,
-            .allocator = allocator,
-        };
-        batch[n] = .{ .task_fn = contextChunkTask, .ctx = &chunk_ctxs[n] };
-        offset = end;
-    }
-
-    var wg = getPool().waitGroup();
-    _ = getPool().submitBatch(batch[0..n], .{ .wait_group = &wg }) catch {
-        for (devices, 0..) |device, i| {
-            results[i] = creator(device, allocator);
-        }
-        return;
     };
-    wg.wait();
+    forEach(DeviceInfo, ContextCreateResult, devices, results, 2, Create{ .creator = creator, .allocator = allocator });
 }
 
 // ============================================================================
@@ -305,20 +281,6 @@ pub const CommandBufferResult = struct {
 /// Command recorder function type
 pub const CommandRecorder = *const fn (input: CommandBufferInput) CommandBufferResult;
 
-/// Per-chunk context for parallel command recording
-const CommandChunkCtx = struct {
-    inputs: []const CommandBufferInput,
-    results: []CommandBufferResult,
-    recorder: CommandRecorder,
-};
-
-fn commandChunkTask(raw: *anyopaque, _: *tp.TaskContext) void {
-    const ctx: *CommandChunkCtx = @ptrCast(@alignCast(raw));
-    for (ctx.inputs, 0..) |input, i| {
-        ctx.results[i] = ctx.recorder(input);
-    }
-}
-
 /// Record multiple command buffers in parallel.
 ///
 /// Each command buffer recording is independent, enabling
@@ -335,41 +297,14 @@ pub fn parallelCommandRecord(
     results: []CommandBufferResult,
     recorder: CommandRecorder,
 ) void {
-    std.debug.assert(inputs.len == results.len);
+    const Record = struct {
+        recorder: CommandRecorder,
 
-    if (inputs.len < 4) {
-        for (inputs, 0..) |input, i| {
-            results[i] = recorder(input);
+        fn run(self: @This(), input: CommandBufferInput) CommandBufferResult {
+            return self.recorder(input);
         }
-        return;
-    }
-
-    const n_chunks = @min(inputs.len, MAX_CHUNKS);
-    var chunk_ctxs: [MAX_CHUNKS]CommandChunkCtx = undefined;
-    var batch: [MAX_CHUNKS]tp.BatchTask = undefined;
-
-    const chunk_size = inputs.len / n_chunks;
-    var offset: usize = 0;
-    var n: usize = 0;
-    while (n < n_chunks and offset < inputs.len) : (n += 1) {
-        const end = if (n == n_chunks - 1) inputs.len else offset + chunk_size;
-        chunk_ctxs[n] = .{
-            .inputs = inputs[offset..end],
-            .results = results[offset..end],
-            .recorder = recorder,
-        };
-        batch[n] = .{ .task_fn = commandChunkTask, .ctx = &chunk_ctxs[n] };
-        offset = end;
-    }
-
-    var wg = getPool().waitGroup();
-    _ = getPool().submitBatch(batch[0..n], .{ .wait_group = &wg }) catch {
-        for (inputs, 0..) |input, i| {
-            results[i] = recorder(input);
-        }
-        return;
     };
-    wg.wait();
+    forEach(CommandBufferInput, CommandBufferResult, inputs, results, 4, Record{ .recorder = recorder });
 }
 
 // ============================================================================
@@ -394,20 +329,6 @@ pub const BufferCopyResult = struct {
 /// Buffer copier function type
 pub const BufferCopier = *const fn (op: BufferCopyOp) BufferCopyResult;
 
-/// Per-chunk context for parallel buffer copies
-const BufferCopyChunkCtx = struct {
-    ops: []const BufferCopyOp,
-    results: []BufferCopyResult,
-    copier: BufferCopier,
-};
-
-fn bufferCopyChunkTask(raw: *anyopaque, _: *tp.TaskContext) void {
-    const ctx: *BufferCopyChunkCtx = @ptrCast(@alignCast(raw));
-    for (ctx.ops, 0..) |op, i| {
-        ctx.results[i] = ctx.copier(op);
-    }
-}
-
 /// Copy multiple buffers in parallel.
 ///
 /// Each buffer copy is independent, enabling parallel
@@ -424,41 +345,14 @@ pub fn parallelBufferCopy(
     results: []BufferCopyResult,
     copier: BufferCopier,
 ) void {
-    std.debug.assert(ops.len == results.len);
+    const Copy = struct {
+        copier: BufferCopier,
 
-    if (ops.len < 4) {
-        for (ops, 0..) |op, i| {
-            results[i] = copier(op);
+        fn run(self: @This(), op: BufferCopyOp) BufferCopyResult {
+            return self.copier(op);
         }
-        return;
-    }
-
-    const n_chunks = @min(ops.len, MAX_CHUNKS);
-    var chunk_ctxs: [MAX_CHUNKS]BufferCopyChunkCtx = undefined;
-    var batch: [MAX_CHUNKS]tp.BatchTask = undefined;
-
-    const chunk_size = ops.len / n_chunks;
-    var offset: usize = 0;
-    var n: usize = 0;
-    while (n < n_chunks and offset < ops.len) : (n += 1) {
-        const end = if (n == n_chunks - 1) ops.len else offset + chunk_size;
-        chunk_ctxs[n] = .{
-            .ops = ops[offset..end],
-            .results = results[offset..end],
-            .copier = copier,
-        };
-        batch[n] = .{ .task_fn = bufferCopyChunkTask, .ctx = &chunk_ctxs[n] };
-        offset = end;
-    }
-
-    var wg = getPool().waitGroup();
-    _ = getPool().submitBatch(batch[0..n], .{ .wait_group = &wg }) catch {
-        for (ops, 0..) |op, i| {
-            results[i] = copier(op);
-        }
-        return;
     };
-    wg.wait();
+    forEach(BufferCopyOp, BufferCopyResult, ops, results, 4, Copy{ .copier = copier });
 }
 
 // ============================================================================
@@ -670,4 +564,20 @@ test "parallel buffer copy - zero size" {
     for (results) |result| {
         try std.testing.expect(!result.success);
     }
+}
+
+test "ENG-8274: chunks are even and leave out nothing" {
+    for ([_]usize{ 2, 63, 64, 65, 127, 128, 1000 }) |len| {
+        const count = @min(len, MAX_CHUNKS);
+        try std.testing.expectEqual(0, chunkStart(len, count, 0));
+        try std.testing.expectEqual(len, chunkStart(len, count, count));
+        for (0..count) |i| {
+            const size = chunkStart(len, count, i + 1) - chunkStart(len, count, i);
+            try std.testing.expect(size == len / count or size == len / count + 1);
+        }
+    }
+}
+
+test {
+    _ = @import("parallel_test.zig");
 }

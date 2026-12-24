@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `parallelShaderPrecompile`, `parallelContextCreate`, `parallelCommandRecord` and `parallelBufferCopy` left results unwritten, without an error, when the thread pool was nearly full or was shutting down. The calling thread now does the work that the pool does not take. The chunks have even sizes: of 127 items, the last chunk had 64 (ENG-8274).
+- `zig build test` runs the tests of `parallel`, which it left out (ENG-8274).
+
 ## [0.1.24] - 2026-12-22
 
 ### Changed

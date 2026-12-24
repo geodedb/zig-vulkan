@@ -210,6 +210,10 @@ pub fn build(b: *std.Build) void {
     const run_lib_tests = b.addRunArtifact(lib_tests);
     test_step.dependOn(&run_lib_tests.step);
 
+    // `parallel` is a module of its own, whose tests the library tests leave out.
+    const parallel_tests: ?*std.Build.Step.Compile = if (parallel_mod) |pm| b.addTest(.{ .root_module = pm }) else null;
+    if (parallel_tests) |tests| test_step.dependOn(&b.addRunArtifact(tests).step);
+
     // Observability seam tests. Two test roots:
     //
     //   - observability_disabled_test.zig: runs under BOTH flag values.
@@ -279,6 +283,7 @@ pub fn build(b: *std.Build) void {
     for ([_]*std.Build.Step.Compile{ lib_tests, disabled_obs_tests, enabled_obs_tests, integration_tests }) |tests| {
         test_compile_step.dependOn(&tests.step);
     }
+    if (parallel_tests) |tests| test_compile_step.dependOn(&tests.step);
 
     // ==========================================================================
     // Benchmarks
