@@ -5,8 +5,7 @@
 //!
 //! Provides utilities for handling and recovering from Vulkan errors:
 //! - Automatic retry with exponential backoff
-//! - Resource recreation on device lost
-//! - Graceful degradation strategies
+//! - Resource recreation on device lost, by callbacks of the application
 //! - Error context and debugging
 //!
 //! ## Usage
@@ -15,15 +14,13 @@
 //! const recovery = @import("vulkan").recovery;
 //!
 //! // Retry an operation with exponential backoff
-//! const result = try recovery.retry(3, .{ .base_delay_ms = 10 }, fn() !T {
-//!     return riskyOperation();
-//! });
+//! const value = try recovery.retry(u32, .{ .base_delay_ms = 10 }, riskyOperation);
 //!
-//! // Handle device lost with recreation
-//! var handler = recovery.DeviceLostHandler.init(&ctx);
-//! try handler.execute(fn(ctx: *Context) !void {
-//!     // ... operations that might cause device lost
-//! });
+//! // Recreate resources and retry once when the device is lost
+//! var handler = recovery.DeviceLostHandler.init(allocator, .{});
+//! defer handler.deinit();
+//! try handler.registerResource("device", &app, App.recreateDevice, 100);
+//! const result = try handler.execute(u32, App.compute, &app);
 //! ```
 
 const std = @import("std");
@@ -35,8 +32,8 @@ fn nanoTimestamp() i128 {
 fn getIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
-const builtin = @import("builtin");
 const err = @import("../vk/error.zig");
+const types = @import("../vk/types.zig");
 const sleepMs = @import("sleep.zig").sleepMs;
 
 /// Error severity levels
@@ -59,22 +56,15 @@ pub const ErrorContext = struct {
     location: []const u8,
     /// Additional context message
     message: []const u8,
-    /// Timestamp (nanoseconds since epoch)
+    /// Timestamp (nanoseconds of a monotonic clock)
     timestamp: i128,
     /// Retry count (if retrying)
     retry_count: u32,
 
-    pub fn format(
-        self: ErrorContext,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
+    pub fn format(self: ErrorContext, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print("[{s}] {s}: {s} (retries: {d})", .{
             self.location,
-            @tagName(self.error_code),
+            @errorName(self.error_code),
             self.message,
             self.retry_count,
         });
@@ -93,7 +83,8 @@ pub const RetryConfig = struct {
     backoff_multiplier: f32 = 2.0,
     /// Add jitter to delays
     add_jitter: bool = true,
-    /// Only retry transient errors
+    /// Only retry transient errors, not recoverable ones. This is about the
+    /// errors of this package; all others are always retried.
     transient_only: bool = true,
 };
 
@@ -141,77 +132,51 @@ pub fn isTransient(error_code: err.Error) bool {
 }
 
 /// Retry an operation with exponential backoff
+///
+/// `operation` is a function without parameters that returns `!T`.
 pub fn retry(
     comptime T: type,
     config: RetryConfig,
     operation: anytype,
 ) !T {
-    var attempt: u32 = 0;
-    var delay: u64 = config.base_delay_ms;
+    var retries: u32 = 0;
+    var delay = @min(config.base_delay_ms, config.max_delay_ms);
 
-    while (true) {
-        const result = operation();
-
-        if (result) |value| {
+    while (true) : (retries += 1) {
+        if (operation()) |value| {
             return value;
         } else |e| {
-            attempt += 1;
-
-            // Check if we should retry
-            const should_retry = blk: {
-                if (attempt > config.max_retries) break :blk false;
-
-                // Check if error is from our error set (err.Error)
-                // Use inline switch to check if the error is one we know about
-                const is_known_error = switch (e) {
-                    err.Error.DeviceLost,
-                    err.Error.OutOfDeviceMemory,
-                    err.Error.OutOfHostMemory,
-                    err.Error.Timeout,
-                    err.Error.NotReady,
-                    => true,
-                    else => false,
-                };
-
-                if (is_known_error) {
-                    if (config.transient_only) {
-                        break :blk isTransient(e);
-                    }
-                    break :blk isRecoverable(e);
-                }
-
-                // For other error types, always retry up to limit
-                break :blk true;
-            };
-
-            if (!should_retry) {
-                return e;
-            }
-
-            // Wait before retrying
-            // Cap jitter range to u32 max to prevent overflow in intRangeAtMost
-            const jitter_range = @min(delay / 4, std.math.maxInt(u32));
-            if (builtin.mode == .Debug and delay / 4 > std.math.maxInt(u32)) {
-                std.log.debug("Jitter range truncated from {d} to {d} (delay too large)", .{
-                    delay / 4,
-                    jitter_range,
-                });
-            }
-            const actual_delay = if (config.add_jitter) blk: {
-                // Use PRNG seeded from monotonic clock for jitter
-                var prng = std.Random.DefaultPrng.init(@as(u64, @intCast(nanoTimestamp() & 0xFFFFFFFFFFFFFFFF)));
-                break :blk delay + @as(u64, prng.random().intRangeAtMost(u32, 0, @as(u32, @intCast(jitter_range))));
-            } else delay;
-
-            sleepMs(actual_delay);
-
-            // Exponential backoff
-            delay = @min(
-                @as(u64, @intFromFloat(@as(f32, @floatFromInt(delay)) * config.backoff_multiplier)),
-                config.max_delay_ms,
-            );
+            if (retries >= config.max_retries or !shouldRetry(e, config.transient_only)) return e;
         }
+        sleepMs(if (config.add_jitter) withJitter(delay) else delay);
+        delay = nextDelay(delay, config);
     }
+}
+
+fn shouldRetry(e: anyerror, transient_only: bool) bool {
+    const known = toVulkanError(e) orelse return true;
+    return if (transient_only) isTransient(known) else isRecoverable(known);
+}
+
+/// The error if it is one of this package
+fn toVulkanError(e: anyerror) ?err.Error {
+    inline for (@typeInfo(err.Error).error_set.?) |known| {
+        if (e == @field(anyerror, known.name)) return @field(err.Error, known.name);
+    }
+    return null;
+}
+
+fn withJitter(delay: u64) u64 {
+    const seed: u64 = @truncate(@as(u128, @bitCast(nanoTimestamp())));
+    var prng = std.Random.DefaultPrng.init(seed);
+    return delay +| prng.random().uintAtMost(u64, delay / 4);
+}
+
+fn nextDelay(delay: u64, config: RetryConfig) u64 {
+    const next = @as(f64, @floatFromInt(delay)) * config.backoff_multiplier;
+    // Also true if it is not a number
+    if (!(next < @as(f64, @floatFromInt(config.max_delay_ms)))) return config.max_delay_ms;
+    return @intFromFloat(@max(next, 0));
 }
 
 /// Error recovery strategy
@@ -261,6 +226,8 @@ pub fn defaultErrorHandler(error_code: err.Error, context: *const ErrorContext) 
 }
 
 /// Error collector for aggregating errors
+///
+/// Keeps the slices given to `record`, which must stay valid.
 pub const ErrorCollector = struct {
     errors: std.ArrayListUnmanaged(ErrorContext),
     max_errors: usize,
@@ -284,6 +251,7 @@ pub const ErrorCollector = struct {
     /// Note: This is a best-effort function. If recording fails due to
     /// memory allocation, a warning is logged but no error is returned.
     pub fn record(self: *Self, error_code: err.Error, location: []const u8, message: []const u8) void {
+        if (self.max_errors == 0) return;
         if (self.errors.items.len >= self.max_errors) {
             // Remove oldest error
             _ = self.errors.orderedRemove(0);
@@ -334,7 +302,7 @@ pub const ErrorCollector = struct {
     pub fn printSummary(self: Self, writer: anytype) !void {
         try writer.print("Error summary: {d} error(s)\n", .{self.errors.items.len});
         for (self.errors.items) |e| {
-            try writer.print("  - {}\n", .{e});
+            try writer.print("  - {f}\n", .{e});
         }
     }
 };
@@ -490,7 +458,7 @@ pub const DeviceLostConfig = struct {
     max_recreation_attempts: u32 = 3,
     /// Delay between recreation attempts in milliseconds
     recreation_delay_ms: u64 = 100,
-    /// Whether to automatically wait for device idle before recreation
+    /// Without effect: a handler does not know the device
     wait_for_idle: bool = true,
     /// Log recreation progress
     enable_logging: bool = true,
@@ -515,7 +483,7 @@ pub const DeviceLostConfig = struct {
 /// try handler.registerResource("my_buffer", buffer_ptr, myBufferRecreate, 100);
 ///
 /// // Execute operation with recovery
-/// const result = handler.execute(myRiskyOperation, my_context);
+/// const result = try handler.execute(u32, myRiskyOperation, my_context);
 /// ```
 pub const DeviceLostHandler = struct {
     allocator: std.mem.Allocator,
@@ -672,26 +640,19 @@ pub const DeviceLostHandler = struct {
         return all_valid;
     }
 
-    /// Execute an operation with device lost recovery
+    /// Execute an operation with device lost recovery: when it returns
+    /// DeviceLost, recreate the resources and call it once more.
     pub fn execute(
         self: *Self,
         comptime T: type,
         operation: anytype,
         context: anytype,
     ) !T {
-        const result = operation(context);
-
-        if (result) |value| {
-            return value;
-        } else |e| {
-            // Check if this is a device lost error
-            if (@TypeOf(e) == err.Error and e == err.Error.DeviceLost) {
-                try self.handleDeviceLost();
-                // Retry the operation after recovery
-                return operation(context);
-            }
-            return e;
-        }
+        return operation(context) catch |e| {
+            if (@as(anyerror, e) != error.DeviceLost) return e;
+            try self.handleDeviceLost();
+            return operation(context);
+        };
     }
 
     /// Get recovery statistics
@@ -755,59 +716,43 @@ pub const DeviceLostChecker = struct {
         return .{ .handler = handler };
     }
 
-    /// Check a VkResult and trigger recovery if device lost
-    pub fn check(self: *Self, result: anytype) !void {
-        // Handle raw VkResult values
-        if (@TypeOf(result) == i32) {
-            if (result == -4) { // VK_ERROR_DEVICE_LOST
-                if (self.auto_recover) {
-                    try self.handler.handleDeviceLost();
-                }
-                return err.Error.DeviceLost;
-            }
-            if (result != 0) { // VK_SUCCESS
-                return err.fromVkResult(@enumFromInt(result));
-            }
-            return;
-        }
-
-        // Handle typed Result enum
-        const Result = @TypeOf(result);
-        if (@hasField(Result, "error_device_lost")) {
-            if (result == .error_device_lost) {
-                if (self.auto_recover) {
-                    try self.handler.handleDeviceLost();
-                }
-                return err.Error.DeviceLost;
-            }
-        }
+    /// Check a VkResult (`types.Result` or i32) and trigger recovery if device
+    /// lost. Still returns DeviceLost after a recovery, as the operation did
+    /// not happen, or the error of a failed recovery.
+    pub fn check(self: *Self, result: anytype) (err.Error || RecreationError)!void {
+        const vk_result = toResult(result);
+        if (vk_result == .error_device_lost and self.auto_recover) try self.handler.handleDeviceLost();
+        return err.check(vk_result);
     }
 
     /// Check and return the error (for use with catch)
     /// Note: If device lost recovery fails, the recovery error is logged and
     /// the original DeviceLost error is still returned.
     pub fn checkCatch(self: *Self, result: anytype) err.Error!void {
-        return self.check(result) catch |e| {
-            if (e == err.Error.DeviceLost and self.auto_recover) {
-                self.handler.handleDeviceLost() catch |recovery_err| {
-                    std.log.err("Device lost recovery failed: {s}", .{@errorName(recovery_err)});
-                    // Record the failure in the error log for later analysis
-                    self.handler.error_log.record(
-                        err.Error.DeviceLost,
-                        "DeviceLostChecker.checkCatch",
-                        @errorName(recovery_err),
-                    );
-                };
-            }
-            return e;
-        };
+        const vk_result = toResult(result);
+        if (vk_result == .error_device_lost and self.auto_recover) {
+            self.handler.handleDeviceLost() catch |recovery_err| {
+                std.log.warn("Device lost recovery failed: {s}", .{@errorName(recovery_err)});
+                self.handler.error_log.record(
+                    err.Error.DeviceLost,
+                    "DeviceLostChecker.checkCatch",
+                    @errorName(recovery_err),
+                );
+            };
+        }
+        return err.check(vk_result);
+    }
+
+    fn toResult(result: anytype) types.Result {
+        return if (@TypeOf(result) == types.Result) result else @enumFromInt(result);
     }
 };
 
 /// Global device lost handler for simple use cases
 ///
 /// For applications that don't need complex resource management,
-/// this provides a simple global handler.
+/// this provides a simple global handler. Its functions hold a lock, so the
+/// callbacks to recreate resources must not call them.
 pub const GlobalDeviceLostHandler = struct {
     var instance: ?DeviceLostHandler = null;
     var mutex: std.Io.Mutex = std.Io.Mutex.init;
@@ -872,8 +817,8 @@ pub const GlobalDeviceLostHandler = struct {
 /// const result = try myVulkanOperation();
 ///
 /// // After:
-/// const result = try withDeviceRecoverySimple(struct {
-///     pub fn call() !T {
+/// const result = try withDeviceRecoverySimple(T, struct {
+///     fn call() anyerror!T {
 ///         return myVulkanOperation();
 ///     }
 /// }.call);
@@ -893,7 +838,7 @@ pub fn withDeviceRecoverySimple(
         } else |e| {
             // Check if this is a device lost error
             if (e == err.Error.DeviceLost) {
-                // Try global handler first
+                // Without a global handler nothing could have changed
                 if (GlobalDeviceLostHandler.get()) |h| {
                     h.handleDeviceLost() catch |recovery_err| {
                         std.log.warn("Device recovery failed: {s}", .{@errorName(recovery_err)});
@@ -908,48 +853,6 @@ pub fn withDeviceRecoverySimple(
     }
 
     return err.Error.DeviceLost;
-}
-
-/// Callback wrapper that handles device lost transparently
-///
-/// Wraps a Vulkan operation callback to automatically handle device lost:
-///
-/// ```zig
-/// const safe_fn = wrapWithRecovery(myVulkanFunction);
-/// const result = try safe_fn(args);
-/// ```
-pub fn wrapWithRecovery(
-    comptime func: anytype,
-) @TypeOf(func) {
-    const Fn = @TypeOf(func);
-    const info = @typeInfo(Fn);
-
-    return struct {
-        fn wrapped(args: std.meta.ArgsTuple(Fn)) callconv(info.@"fn".calling_convention) @typeInfo(Fn).@"fn".return_type {
-            var attempts: u32 = 0;
-            while (attempts < 3) : (attempts += 1) {
-                const result = @call(.auto, func, args);
-                if (result) |value| {
-                    return value;
-                } else |e| {
-                    if (e == err.Error.DeviceLost) {
-                        if (GlobalDeviceLostHandler.get()) |h| {
-                            h.handleDeviceLost() catch |recovery_err| {
-                                std.log.warn("Device recovery attempt {d}/3 failed: {s}", .{
-                                    attempts + 1,
-                                    @errorName(recovery_err),
-                                });
-                                continue;
-                            };
-                            continue;
-                        }
-                    }
-                    return e;
-                }
-            }
-            return err.Error.DeviceLost;
-        }
-    }.wrapped;
 }
 
 /// Create a resource guard that automatically unregisters on cleanup
@@ -983,6 +886,10 @@ pub fn AutoUnregister(comptime T: type) type {
 // =============================================================================
 // Tests
 // =============================================================================
+
+test {
+    _ = @import("error_recovery_test.zig");
+}
 
 test "DeviceLostHandler init/deinit" {
     var handler = DeviceLostHandler.init(std.testing.allocator, .{});
