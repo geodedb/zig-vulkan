@@ -483,6 +483,53 @@ test {
     std.testing.refAllDecls(@This());
 }
 
+// Zig compiles a function only when something refers to it, and `refAllDecls`
+// refers to the first level alone: a method of a re-exported type could be
+// broken without any test noticing.
+test "ENG-8270 every public declaration compiles" {
+    comptime {
+        @setEvalBranchQuota(10_000_000);
+        var visited: []const type = &.{};
+        referenceAll(@This(), &visited);
+        // Guards against a walk that stops early and proves nothing.
+        if (visited.len < 200) @compileError("the walk found too few types");
+    }
+}
+
+/// Refers to every public declaration of `T` and of the types it declares.
+fn referenceAll(comptime T: type, comptime visited: *[]const type) void {
+    if (isForeign(T)) return;
+    for (visited.*) |seen| if (seen == T) return;
+    visited.* = visited.* ++ &[_]type{T};
+    for (std.meta.declarations(T)) |decl| {
+        if (@TypeOf(@field(T, decl.name)) != type) {
+            _ = &@field(T, decl.name);
+            continue;
+        }
+        const field = @field(T, decl.name);
+        switch (@typeInfo(field)) {
+            .@"struct", .@"enum", .@"union", .@"opaque" => referenceAll(field, visited),
+            else => {},
+        }
+    }
+}
+
+/// Types of the standard library and of otel, which have tests of their own.
+fn isForeign(comptime T: type) bool {
+    if (observability.enabled) {
+        if (T == observability.Span) return true;
+        // Its init does not compile with otel 0.1.32, whose config.resolve
+        // does not. Remove this line with the first version that is repaired.
+        if (T == observability_init) return true;
+    }
+    const name = @typeName(T);
+    return std.mem.startsWith(u8, name, "std.") or std.mem.startsWith(u8, name, "builtin.") or T == std;
+}
+
+test {
+    _ = @import("generics_test.zig");
+}
+
 test "library version is valid" {
     try std.testing.expect(version.major == 0);
     try std.testing.expect(version.minor == 1);
