@@ -396,7 +396,8 @@ fn benchGraphCompile() !void {
 }
 
 fn benchCompilerDetection() !void {
-    _ = vulkan.glsl.detectCompilers(g_allocator);
+    var info = vulkan.glsl.detectCompilers(g_allocator);
+    info.deinit(g_allocator);
 }
 
 pub fn main(init: std.process.Init.Minimal) !void {

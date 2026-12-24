@@ -16,7 +16,8 @@ pub fn main() !void {
     std.debug.print("==================================\n\n", .{});
 
     // Detect available compilers
-    const info = vulkan.glsl.detectCompilers(allocator);
+    var info = vulkan.glsl.detectCompilers(allocator);
+    defer info.deinit(allocator);
 
     std.debug.print("GLSL Compiler (glslc/glslangValidator):\n", .{});
     std.debug.print("  Available: {s}\n", .{if (info.glsl_available) "YES" else "NO"});

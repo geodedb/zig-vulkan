@@ -1466,7 +1466,8 @@ test "GLSL compiler detection" {
     const available = vulkan.glsl.isCompilerAvailable();
     std.debug.print("\nGLSL compiler available: {}\n", .{available});
 
-    const info = vulkan.glsl.detectCompilers(std.testing.allocator);
+    var info = vulkan.glsl.detectCompilers(std.testing.allocator);
+    defer info.deinit(std.testing.allocator);
     std.debug.print("  GLSL: {s}\n", .{if (info.glsl_available) "yes" else "no"});
     if (info.glsl_backend) |backend| {
         std.debug.print("  Backend: {s}\n", .{backend.executable()});
@@ -1477,7 +1478,8 @@ test "HLSL (DXC) compiler detection" {
     const available = vulkan.glsl.isHlslCompilerAvailable();
     std.debug.print("\nHLSL (DXC) compiler available: {}\n", .{available});
 
-    const info = vulkan.glsl.detectCompilers(std.testing.allocator);
+    var info = vulkan.glsl.detectCompilers(std.testing.allocator);
+    defer info.deinit(std.testing.allocator);
     std.debug.print("  DXC: {s}\n", .{if (info.hlsl_available) "yes" else "no"});
     if (info.max_shader_model) |sm| {
         std.debug.print("  Max Shader Model: {s}\n", .{sm.toString()});
@@ -1485,7 +1487,8 @@ test "HLSL (DXC) compiler detection" {
 }
 
 test "unified compiler detection" {
-    const info = vulkan.glsl.detectCompilers(std.testing.allocator);
+    var info = vulkan.glsl.detectCompilers(std.testing.allocator);
+    defer info.deinit(std.testing.allocator);
     std.debug.print("\nCompiler Detection Results:\n", .{});
     std.debug.print("  GLSL available: {}\n", .{info.glsl_available});
     std.debug.print("  HLSL available: {}\n", .{info.hlsl_available});
@@ -1543,10 +1546,6 @@ test "compute graph - basic structure" {
 
     // Compile the graph
     graph.compile() catch |e| {
-        if (e == error.CyclicDependency) {
-            std.debug.print("\nCompute graph basic: skipping (implicit dep cycle from graph API change)\n", .{});
-            return;
-        }
         return e;
     };
 
