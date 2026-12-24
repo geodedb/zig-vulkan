@@ -393,7 +393,7 @@ pub fn queryCooperativeMatrixCapabilities(ctx: *Context, allocator: std.mem.Allo
         const result2 = getCoopMatrix(ctx.physical_device, &count, props.ptr);
         if (result2 == .success) {
             // Convert to our MatrixConfiguration format
-            configurations = allocator.alloc(MatrixConfiguration, count) catch &.{};
+            configurations = allocator.alloc(MatrixConfiguration, count) catch return err.Error.OutOfHostMemory;
 
             for (props[0..count], 0..) |prop, i| {
                 configurations[i] = .{
@@ -439,6 +439,11 @@ pub fn queryAllCapabilities(ctx: *Context, allocator: std.mem.Allocator) Extensi
         .video = queryVideoCapabilities(ctx, allocator) catch null,
         .cooperative_matrix = queryCooperativeMatrixCapabilities(ctx, allocator) catch null,
     };
+}
+
+/// Drivers also report component types that are not in the core specification.
+fn componentName(component: types.ComponentTypeKHR) []const u8 {
+    return std.enums.tagName(types.ComponentTypeKHR, component) orelse "other";
 }
 
 /// Print extension capabilities summary
@@ -494,9 +499,9 @@ pub fn printCapabilitiesSummary(caps: ExtensionCapabilities, writer: anytype) !v
                 config.m,
                 config.n,
                 config.k,
-                @tagName(config.a_type),
-                @tagName(config.b_type),
-                @tagName(config.result_type),
+                componentName(config.a_type),
+                componentName(config.b_type),
+                componentName(config.result_type),
             });
         }
     } else {
@@ -1382,19 +1387,19 @@ pub const MemoryPressureHandler = struct {
         if (budget_info.budget_extension_available) {
             const total_budget = budget_info.getDeviceLocalBudget(self.ctx.memory_properties);
             const total_usage = budget_info.getDeviceLocalUsage(self.ctx.memory_properties);
-            // Calculate target usage with bounds checking to prevent overflow
-            const target_f = @as(f64, @floatFromInt(total_budget)) * self.config.target_threshold;
-            const target_capped = @min(target_f, @as(f64, std.math.maxInt(usize)));
-            const target_usage: usize = if (target_capped < 0) 0 else @intFromFloat(target_capped);
-
-            if (total_usage > target_usage) {
-                bytes_to_free = @max(bytes_to_free, total_usage - target_usage);
-            }
+            bytes_to_free = @max(bytes_to_free, excessUsage(total_usage, total_budget, self.config.target_threshold));
         }
 
         // Attempt eviction
         const freed = self.evict(bytes_to_free);
         return freed >= bytes_needed;
+    }
+
+    /// Bytes by which `usage` exceeds the share `threshold` of `budget`.
+    fn excessUsage(usage: u64, budget: u64, threshold: f64) usize {
+        // Saturates, and is 0 for NaN and negative values.
+        const target = std.math.lossyCast(u64, @as(f64, @floatFromInt(budget)) * threshold);
+        return std.math.cast(usize, usage -| target) orelse std.math.maxInt(usize);
     }
 
     /// Evict resources to free at least bytes_needed
@@ -1409,36 +1414,36 @@ pub const MemoryPressureHandler = struct {
         }.lessThan);
 
         var total_freed: usize = 0;
-        var evicted_indices = std.ArrayListUnmanaged(usize).empty;
-        defer evicted_indices.deinit(self.allocator);
-
-        for (self.resources.items, 0..) |*resource, idx| {
-            if (total_freed >= bytes_needed) break;
-            if (resource.in_use) continue;
+        var index: usize = 0;
+        // Bounds the loop even if a callback registers its resource again.
+        for (0..self.resources.items.len) |_| {
+            if (total_freed >= bytes_needed or index >= self.resources.items.len) break;
+            // A copy: the callback may register or unregister resources.
+            const resource = self.resources.items[index];
+            if (resource.in_use) {
+                index += 1;
+                continue;
+            }
 
             if (self.config.enable_logging) {
                 std.log.info("Memory pressure: evicting '{s}' ({d} bytes)", .{ resource.name, resource.size_bytes });
             }
 
             const result = resource.evict_fn(resource.user_data, bytes_needed - total_freed);
-            if (result.success) {
-                total_freed += result.bytes_freed;
-                self.stats.total_bytes_evicted += result.bytes_freed;
-                self.stats.eviction_count += 1;
-                evicted_indices.append(self.allocator, idx) catch |e| {
-                    // If we can't track evicted index, resource remains in list but is already freed
-                    std.log.warn("MemoryPressureHandler.evict: failed to track evicted resource index: {s} - resource list may be stale", .{
-                        @errorName(e),
-                    });
-                };
+            if (!result.success) {
+                index += 1;
+                continue;
             }
-        }
-
-        // Remove evicted resources (in reverse order to maintain indices)
-        var i: usize = evicted_indices.items.len;
-        while (i > 0) {
-            i -= 1;
-            _ = self.resources.orderedRemove(evicted_indices.items[i]);
+            total_freed +|= result.bytes_freed;
+            self.stats.total_bytes_evicted += result.bytes_freed;
+            self.stats.eviction_count += 1;
+            // Drop it at once, so that nothing can evict it a second time.
+            if (index < self.resources.items.len) {
+                const current = self.resources.items[index];
+                if (current.user_data == resource.user_data and current.evict_fn == resource.evict_fn) {
+                    _ = self.resources.orderedRemove(index);
+                }
+            }
         }
 
         self.stats.tracked_resources = self.resources.items.len;
@@ -1736,3 +1741,69 @@ test "ENG-8108 polling thread starts and stops" {
 }
 
 const fake = @import("../testing/fake_driver.zig");
+
+test "ENG-8270 memory pressure evicts by priority until usage meets the target" {
+    const Budget = struct {
+        var usage: u64 = 0;
+        fn query(_: types.PhysicalDevice, output: *types.PhysicalDeviceMemoryProperties2) callconv(.c) void {
+            const budget: *types.PhysicalDeviceMemoryBudgetPropertiesEXT = @ptrCast(@alignCast(output.p_next.?));
+            budget.heap_budget[0] = 1000;
+            budget.heap_usage[0] = usage;
+        }
+        /// Frees 100 bytes, or refuses when its flag is not set.
+        fn evict(user_data: ?*anyopaque, _: usize) EvictionResult {
+            const willing: *bool = @ptrCast(user_data.?);
+            if (!willing.*) return .{ .bytes_freed = 0, .success = false };
+            usage -= 100;
+            return .{ .bytes_freed = 100, .success = true };
+        }
+    };
+    var ctx: Context = undefined;
+    ctx.allocator = std.testing.allocator;
+    ctx.instance_dispatch = .{ .vkGetPhysicalDeviceMemoryProperties2 = Budget.query };
+    ctx.physical_device = @ptrFromInt(0x1000);
+    ctx.memory_properties = std.mem.zeroes(types.PhysicalDeviceMemoryProperties);
+    ctx.memory_properties.memory_heap_count = 1;
+    ctx.memory_properties.memory_heaps[0] = .{ .size = 2000, .flags = .{ .device_local = true } };
+
+    var handler = MemoryPressureHandler.init(std.testing.allocator, &ctx, .{
+        .warning_threshold = 0.8,
+        .critical_threshold = 0.95,
+        .target_threshold = 0.7,
+        .enable_logging = false,
+    });
+    defer handler.deinit();
+    var willing = [_]bool{ true, false, true, true };
+    try handler.registerResource("low", &willing[0], Budget.evict, 0, 100);
+    try handler.registerResource("refuses", &willing[1], Budget.evict, 1, 100);
+    try handler.registerResource("busy", &willing[2], Budget.evict, 2, 100);
+    try handler.registerResource("high", &willing[3], Budget.evict, 3, 100);
+    handler.markInUse(&willing[2], true);
+
+    Budget.usage = 500;
+    try std.testing.expect(handler.checkAndEvict(100));
+    try std.testing.expectEqual(4, handler.getStats().tracked_resources);
+
+    // 900 used, 700 wanted: "low" and "high" go, the other two stay.
+    Budget.usage = 900;
+    try std.testing.expect(handler.checkAndEvict(1));
+    try std.testing.expectEqual(700, Budget.usage);
+    try std.testing.expectEqual(2, handler.getStats().tracked_resources);
+    try std.testing.expectEqual(200, handler.getStats().total_bytes_evicted);
+
+    // Nothing is left that can go.
+    Budget.usage = 1000;
+    try std.testing.expect(!handler.checkAndEvict(1));
+
+    var buf: [256]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buf, "{f}", .{handler.check()});
+    try std.testing.expect(std.mem.startsWith(u8, text, "Memory Status: CRITICAL"));
+}
+
+test "ENG-8270 excess usage survives extreme budgets" {
+    const excess = MemoryPressureHandler.excessUsage;
+    try std.testing.expectEqual(200, excess(900, 1000, 0.7));
+    try std.testing.expectEqual(0, excess(100, 1000, 0.7));
+    try std.testing.expectEqual(0, excess(std.math.maxInt(u64), std.math.maxInt(u64), 1.0));
+    try std.testing.expectEqual(900, excess(900, 1000, -1.0));
+}

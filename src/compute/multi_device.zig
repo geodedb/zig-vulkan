@@ -144,8 +144,8 @@ pub const PhysicalDeviceHandle = struct {
         };
     }
 
-    /// Get device name as string
-    pub fn getName(self: Self) []const u8 {
+    /// Get device name as string, valid as long as the handle
+    pub fn getName(self: *const Self) []const u8 {
         const len = std.mem.indexOfScalar(u8, &self.properties.device_name, 0) orelse self.properties.device_name.len;
         return self.properties.device_name[0..len];
     }
@@ -380,7 +380,9 @@ pub const MultiDeviceContext = struct {
     /// contexts were successfully created, all previously created contexts are
     /// properly cleaned up before returning the error.
     pub fn createAllContexts(self: Self, options: Options) err.Error![]Context {
-        var contexts = self.allocator.alloc(Context, self.devices.len) catch return err.Error.OutOfHostMemory;
+        var capable: usize = 0;
+        for (self.devices) |dev| capable += @intFromBool(dev.compute_queue_family != null);
+        const contexts = self.allocator.alloc(Context, capable) catch return err.Error.OutOfHostMemory;
         errdefer self.allocator.free(contexts);
 
         var count: usize = 0;
@@ -398,11 +400,6 @@ pub const MultiDeviceContext = struct {
             }
         }
 
-        // Shrink to actual size
-        if (count < contexts.len) {
-            contexts = self.allocator.realloc(contexts, count) catch contexts;
-        }
-
         return contexts;
     }
 
@@ -414,7 +411,7 @@ pub const MultiDeviceContext = struct {
             const caps = dev.getCapabilities();
             try writer.print("  [{d}] {s}\n", .{ dev.index, dev.getName() });
             try writer.print("       Type: {s}, Memory: {d} MB\n", .{
-                @tagName(dev.properties.device_type),
+                std.enums.tagName(types.PhysicalDeviceType, dev.properties.device_type) orelse "unknown",
                 caps.memory_size / (1024 * 1024),
             });
             try writer.print("       Compute: {s}, Timestamps: {s}\n", .{
@@ -445,6 +442,10 @@ pub const DevicePool = struct {
         defer multi.deinit(); // Safe: Contexts create their own instances
 
         const contexts = try multi.createAllContexts(options);
+        if (contexts.len == 0) {
+            allocator.free(contexts);
+            return err.Error.NoComputeQueue;
+        }
 
         return Self{
             .contexts = contexts,
