@@ -17,12 +17,16 @@
 //! ## Example
 //!
 //! ```zig
+//! // Without `dedicated_queues` the device has the compute queue only, and
+//! // the manager sends everything there.
+//! var ctx = try Context.init(allocator, .{ .features = .{ .dedicated_queues = true } });
+//! defer ctx.deinit();
 //! var queue_manager = try QueueManager.init(&ctx);
 //! defer queue_manager.deinit();
 //!
 //! // Submit transfer on dedicated queue while compute is running
-//! try queue_manager.submitTransfer(transfer_cmd, null, transfer_done);
-//! try queue_manager.submitCompute(compute_cmd, null, compute_done);
+//! try queue_manager.submitTransfer(transfer_cmd, null, transfer_done, null);
+//! try queue_manager.submitCompute(compute_cmd, null, compute_done, null);
 //!
 //! // Wait for both to complete
 //! try queue_manager.waitAll();
@@ -88,8 +92,10 @@ pub const QueueManager = struct {
 
     /// Initialize the queue manager from a context
     ///
-    /// Discovers available queues and creates command pools for each queue family.
-    /// If multiple queues are available, enables async operations.
+    /// Uses the queues that the context created and makes a command pool for
+    /// each further queue family. Request the queues with
+    /// `Options.features.dedicated_queues`; otherwise all work goes to the
+    /// compute queue.
     pub fn init(ctx: *Context) err.Error!Self {
         var self = Self{
             .allocator = ctx.allocator,
@@ -114,12 +120,16 @@ pub const QueueManager = struct {
             .timestamp_valid_bits = ctx.timestamp_valid_bits,
         };
 
-        // Try to find dedicated transfer queue
-        self.transfer_queue = try self.findDedicatedTransferQueue(ctx);
-        self.has_async_transfer = self.transfer_queue != null;
+        const transfer = ctx.transfer_queue_family orelse return self;
+        const families = try ctx.instance_dispatch.getPhysicalDeviceQueueFamilyProperties(ctx.physical_device, ctx.allocator);
+        defer ctx.allocator.free(families);
+        self.transfer_queue = try self.createQueueInfo(transfer, families[transfer]);
+        errdefer self.device_dispatch.vkDestroyCommandPool.?(self.device, self.transfer_queue.?.command_pool, null);
+        self.has_async_transfer = true;
 
-        // Try to find async compute queue (secondary compute queue)
-        self.async_compute_queue = try self.findAsyncComputeQueue(ctx);
+        if (ctx.async_compute_queue_family) |family| {
+            self.async_compute_queue = try self.createQueueInfo(family, families[family]);
+        }
         self.has_async_compute = self.async_compute_queue != null;
 
         return self;
@@ -237,7 +247,8 @@ pub const QueueManager = struct {
         signal_semaphore: ?Semaphore,
         fence: ?Fence,
     ) err.Error!void {
-        var wait_stage = types.PipelineStageFlags{ .transfer = true };
+        // The commands may be of any kind, and all of them have to wait.
+        const wait_stage = types.PipelineStageFlags{ .all_commands = true };
 
         const submit_info = types.SubmitInfo{
             .wait_semaphore_count = if (wait_semaphore != null) 1 else 0,
@@ -304,65 +315,7 @@ pub const QueueManager = struct {
     // Private helpers
     // =========================================================================
 
-    fn findDedicatedTransferQueue(self: *Self, ctx: *Context) err.Error!?QueueFamilyInfo {
-        // Get queue family properties
-        const queue_families = ctx.instance_dispatch.getPhysicalDeviceQueueFamilyProperties(
-            ctx.physical_device,
-            ctx.allocator,
-        ) catch return null;
-        defer ctx.allocator.free(queue_families);
-
-        // Look for a transfer-only queue (no compute, no graphics)
-        for (queue_families, 0..) |qf, i| {
-            const idx: u32 = @intCast(i);
-            if (idx == ctx.compute_queue_family) continue; // Skip main compute family
-
-            if (qf.queue_flags.transfer and !qf.queue_flags.compute and !qf.queue_flags.graphics) {
-                // Found dedicated transfer queue
-                return try self.createQueueInfo(ctx, idx, qf);
-            }
-        }
-
-        // Look for any transfer queue in a different family
-        for (queue_families, 0..) |qf, i| {
-            const idx: u32 = @intCast(i);
-            if (idx == ctx.compute_queue_family) continue;
-
-            if (qf.queue_flags.transfer) {
-                return try self.createQueueInfo(ctx, idx, qf);
-            }
-        }
-
-        return null;
-    }
-
-    fn findAsyncComputeQueue(self: *Self, ctx: *Context) err.Error!?QueueFamilyInfo {
-        const queue_families = ctx.instance_dispatch.getPhysicalDeviceQueueFamilyProperties(
-            ctx.physical_device,
-            ctx.allocator,
-        ) catch return null;
-        defer ctx.allocator.free(queue_families);
-
-        // Note: The device is created with queue_count=1 in Context.init(), so we cannot
-        // get a second queue from the same family. Attempting vkGetDeviceQueue with index > 0
-        // when only 1 queue was created would be undefined behavior per Vulkan spec.
-        // To use multiple queues from the same family, Context.init() would need to be
-        // modified to request multiple queues during device creation.
-
-        // Try to find a different compute-capable family
-        for (queue_families, 0..) |qf, i| {
-            const idx: u32 = @intCast(i);
-            if (idx == ctx.compute_queue_family) continue;
-
-            if (qf.queue_flags.compute) {
-                return try self.createQueueInfo(ctx, idx, qf);
-            }
-        }
-
-        return null;
-    }
-
-    fn createQueueInfo(self: *Self, _: *Context, family_index: u32, qf: types.QueueFamilyProperties) err.Error!QueueFamilyInfo {
+    fn createQueueInfo(self: *Self, family_index: u32, qf: types.QueueFamilyProperties) err.Error!QueueFamilyInfo {
         // Get queue handle
         var queue: types.Queue = undefined;
         self.device_dispatch.vkGetDeviceQueue.?(self.device, family_index, 0, &queue);
@@ -415,6 +368,9 @@ pub const QueueCapabilities = struct {
 };
 
 /// Timeline semaphore for advanced synchronization
+///
+/// Needs `Options.features.timeline_semaphore`; `init` returns
+/// `FeatureNotPresent` without it.
 pub const TimelineSemaphore = struct {
     handle: types.Semaphore,
     device: types.Device,
@@ -425,6 +381,7 @@ pub const TimelineSemaphore = struct {
 
     /// Create a timeline semaphore with initial value
     pub fn init(ctx: *Context, initial_value: u64) err.Error!Self {
+        if (!ctx.options.features.timeline_semaphore) return err.Error.FeatureNotPresent;
         const type_info = types.SemaphoreTypeCreateInfo{
             .semaphore_type = .timeline,
             .initial_value = initial_value,
@@ -600,18 +557,23 @@ pub const ImageOwnershipTransfer = struct {
 /// try sync.addBufferTransfer(.{
 ///     .src_queue_family = compute_family,
 ///     .dst_queue_family = transfer_family,
-///     .buffer = my_buffer,
+///     .buffer = my_buffer.handle,
 ///     .offset = 0,
-///     .size = VK_WHOLE_SIZE,
+///     .size = vulkan.vk.types.WHOLE_SIZE,
 /// });
 ///
+/// const written = AccessFlags{ .shader_write = true };
+/// const read = AccessFlags{ .transfer_read = true };
+/// const compute = PipelineStageFlags{ .compute_shader = true };
+/// const transfer = PipelineStageFlags{ .transfer = true };
+///
 /// // Record release barrier on source queue
-/// try sync.recordReleaseBarriers(&src_cmd);
+/// sync.recordReleaseBarriers(&src_cmd, written, read, compute, transfer);
 ///
 /// // Submit and signal semaphore...
 ///
 /// // Record acquire barrier on destination queue
-/// try sync.recordAcquireBarriers(&dst_cmd);
+/// sync.recordAcquireBarriers(&dst_cmd, written, read, compute, transfer);
 /// ```
 pub const QueueSync = struct {
     allocator: std.mem.Allocator,
@@ -655,175 +617,84 @@ pub const QueueSync = struct {
 
     /// Record release barriers on source command buffer
     /// Call this before submitting to the source queue
+    ///
+    /// Only `src_access` and `src_stage` matter. What follows happens on the
+    /// other queue, behind the semaphore, and its stage may not even exist on
+    /// this one (VUID-vkCmdPipelineBarrier-dstStageMask-06462).
     pub fn recordReleaseBarriers(
         self: Self,
         cmd: *CommandBuffer,
         src_access: types.AccessFlags,
-        _: types.AccessFlags, // dst_access not used for release barriers
+        _: types.AccessFlags,
         src_stage: types.PipelineStageFlags,
-        dst_stage: types.PipelineStageFlags,
+        _: types.PipelineStageFlags,
     ) void {
-        if (self.buffer_transfers.items.len == 0 and self.image_transfers.items.len == 0) return;
-
-        // Process barriers in batches to handle large transfer counts
-        const BATCH_SIZE = 16;
-
-        // Process buffer barriers in batches
-        var buf_offset: usize = 0;
-        while (buf_offset < self.buffer_transfers.items.len) {
-            var buffer_barriers: [BATCH_SIZE]types.BufferMemoryBarrier = undefined;
-            const remaining = self.buffer_transfers.items.len - buf_offset;
-            const batch_count = @min(remaining, BATCH_SIZE);
-
-            for (self.buffer_transfers.items[buf_offset..][0..batch_count], 0..) |t, i| {
-                buffer_barriers[i] = types.BufferMemoryBarrier{
-                    .src_access_mask = src_access,
-                    .dst_access_mask = .{}, // No access needed for release
-                    .src_queue_family_index = t.src_queue_family,
-                    .dst_queue_family_index = t.dst_queue_family,
-                    .buffer = t.buffer,
-                    .offset = t.offset,
-                    .size = t.size,
-                };
-            }
-
-            cmd.dispatch.vkCmdPipelineBarrier.?(
-                cmd.handle,
-                src_stage,
-                dst_stage,
-                .{},
-                0,
-                null,
-                @intCast(batch_count),
-                &buffer_barriers,
-                0,
-                null,
-            );
-
-            buf_offset += batch_count;
-        }
-
-        // Process image barriers in batches
-        var img_offset: usize = 0;
-        while (img_offset < self.image_transfers.items.len) {
-            var image_barriers: [BATCH_SIZE]types.ImageMemoryBarrier = undefined;
-            const remaining = self.image_transfers.items.len - img_offset;
-            const batch_count = @min(remaining, BATCH_SIZE);
-
-            for (self.image_transfers.items[img_offset..][0..batch_count], 0..) |t, i| {
-                image_barriers[i] = types.ImageMemoryBarrier{
-                    .src_access_mask = src_access,
-                    .dst_access_mask = .{}, // No access needed for release
-                    .old_layout = t.old_layout,
-                    .new_layout = t.old_layout, // Keep same layout for release
-                    .src_queue_family_index = t.src_queue_family,
-                    .dst_queue_family_index = t.dst_queue_family,
-                    .image = t.image,
-                    .subresource_range = t.subresource_range,
-                };
-            }
-
-            cmd.dispatch.vkCmdPipelineBarrier.?(
-                cmd.handle,
-                src_stage,
-                dst_stage,
-                .{},
-                0,
-                null,
-                0,
-                null,
-                @intCast(batch_count),
-                &image_barriers,
-            );
-
-            img_offset += batch_count;
-        }
+        self.recordBarriers(cmd, src_access, .{}, src_stage, .{ .bottom_of_pipe = true });
     }
 
     /// Record acquire barriers on destination command buffer
     /// Call this after waiting for the source queue's semaphore
+    ///
+    /// Only `dst_access` and `dst_stage` matter. The barrier waits for all
+    /// commands so that it comes after the semaphore, whatever stage waits.
     pub fn recordAcquireBarriers(
         self: Self,
         cmd: *CommandBuffer,
-        _: types.AccessFlags, // src_access not used for acquire barriers
+        _: types.AccessFlags,
+        dst_access: types.AccessFlags,
+        _: types.PipelineStageFlags,
+        dst_stage: types.PipelineStageFlags,
+    ) void {
+        self.recordBarriers(cmd, .{}, dst_access, .{ .all_commands = true }, dst_stage);
+    }
+
+    /// Record one barrier for each transfer, in batches of a fixed size.
+    fn recordBarriers(
+        self: Self,
+        cmd: *CommandBuffer,
+        src_access: types.AccessFlags,
         dst_access: types.AccessFlags,
         src_stage: types.PipelineStageFlags,
         dst_stage: types.PipelineStageFlags,
     ) void {
-        if (self.buffer_transfers.items.len == 0 and self.image_transfers.items.len == 0) return;
+        const batch_size = 16;
+        const pipelineBarrier = cmd.dispatch.vkCmdPipelineBarrier.?;
 
-        // Process barriers in batches to handle large transfer counts
-        const BATCH_SIZE = 16;
-
-        // Process buffer barriers in batches
-        var buf_offset: usize = 0;
-        while (buf_offset < self.buffer_transfers.items.len) {
-            var buffer_barriers: [BATCH_SIZE]types.BufferMemoryBarrier = undefined;
-            const remaining = self.buffer_transfers.items.len - buf_offset;
-            const batch_count = @min(remaining, BATCH_SIZE);
-
-            for (self.buffer_transfers.items[buf_offset..][0..batch_count], 0..) |t, i| {
-                buffer_barriers[i] = types.BufferMemoryBarrier{
-                    .src_access_mask = .{}, // No access needed for acquire
-                    .dst_access_mask = dst_access,
-                    .src_queue_family_index = t.src_queue_family,
-                    .dst_queue_family_index = t.dst_queue_family,
-                    .buffer = t.buffer,
-                    .offset = t.offset,
-                    .size = t.size,
-                };
-            }
-
-            cmd.dispatch.vkCmdPipelineBarrier.?(
-                cmd.handle,
-                src_stage,
-                dst_stage,
-                .{},
-                0,
-                null,
-                @intCast(batch_count),
-                &buffer_barriers,
-                0,
-                null,
-            );
-
-            buf_offset += batch_count;
+        var buffers = self.buffer_transfers.items;
+        while (buffers.len > 0) {
+            const count = @min(buffers.len, batch_size);
+            var barriers: [batch_size]types.BufferMemoryBarrier = undefined;
+            for (buffers[0..count], barriers[0..count]) |t, *barrier| barrier.* = .{
+                .src_access_mask = src_access,
+                .dst_access_mask = dst_access,
+                .src_queue_family_index = t.src_queue_family,
+                .dst_queue_family_index = t.dst_queue_family,
+                .buffer = t.buffer,
+                .offset = t.offset,
+                .size = t.size,
+            };
+            pipelineBarrier(cmd.handle, src_stage, dst_stage, .{}, 0, null, @intCast(count), &barriers, 0, null);
+            buffers = buffers[count..];
         }
 
-        // Process image barriers in batches
-        var img_offset: usize = 0;
-        while (img_offset < self.image_transfers.items.len) {
-            var image_barriers: [BATCH_SIZE]types.ImageMemoryBarrier = undefined;
-            const remaining = self.image_transfers.items.len - img_offset;
-            const batch_count = @min(remaining, BATCH_SIZE);
-
-            for (self.image_transfers.items[img_offset..][0..batch_count], 0..) |t, i| {
-                image_barriers[i] = types.ImageMemoryBarrier{
-                    .src_access_mask = .{}, // No access needed for acquire
-                    .dst_access_mask = dst_access,
-                    .old_layout = t.old_layout,
-                    .new_layout = t.new_layout, // Apply layout transition
-                    .src_queue_family_index = t.src_queue_family,
-                    .dst_queue_family_index = t.dst_queue_family,
-                    .image = t.image,
-                    .subresource_range = t.subresource_range,
-                };
-            }
-
-            cmd.dispatch.vkCmdPipelineBarrier.?(
-                cmd.handle,
-                src_stage,
-                dst_stage,
-                .{},
-                0,
-                null,
-                0,
-                null,
-                @intCast(batch_count),
-                &image_barriers,
-            );
-
-            img_offset += batch_count;
+        var images = self.image_transfers.items;
+        while (images.len > 0) {
+            const count = @min(images.len, batch_size);
+            var barriers: [batch_size]types.ImageMemoryBarrier = undefined;
+            for (images[0..count], barriers[0..count]) |t, *barrier| barrier.* = .{
+                .src_access_mask = src_access,
+                .dst_access_mask = dst_access,
+                // Both halves of an ownership transfer name the same layouts;
+                // the transition happens once.
+                .old_layout = t.old_layout,
+                .new_layout = t.new_layout,
+                .src_queue_family_index = t.src_queue_family,
+                .dst_queue_family_index = t.dst_queue_family,
+                .image = t.image,
+                .subresource_range = t.subresource_range,
+            };
+            pipelineBarrier(cmd.handle, src_stage, dst_stage, .{}, 0, null, 0, null, @intCast(count), &barriers);
+            images = images[count..];
         }
     }
 
@@ -879,7 +750,11 @@ pub const CrossQueueCoordinator = struct {
         return self.transfer_semaphore.?;
     }
 
-    /// Execute a buffer transfer from compute queue to transfer queue
+    /// Hand a buffer that a shader wrote to the transfer queue.
+    ///
+    /// Submit `src_cmd` to the compute queue and signal `getSemaphore`, then
+    /// submit `dst_cmd` to the transfer queue and wait for it. Without a
+    /// dedicated transfer queue both go to the compute queue, in this order.
     pub fn transferToTransferQueue(
         self: *Self,
         ctx: *Context,
@@ -887,38 +762,14 @@ pub const CrossQueueCoordinator = struct {
         src_cmd: *CommandBuffer,
         dst_cmd: *CommandBuffer,
     ) err.Error!void {
-        const caps = self.queue_manager.getCapabilities();
-
-        try self.sync.addBufferTransfer(.{
-            .src_queue_family = ctx.compute_queue_family,
-            .dst_queue_family = caps.transfer_queue_family,
-            .buffer = buffer,
-            .offset = 0,
-            .size = std.math.maxInt(u64), // VK_WHOLE_SIZE
-        });
-
-        // Record release barrier on compute queue
-        self.sync.recordReleaseBarriers(
-            src_cmd,
-            .{ .shader_write = true },
-            .{ .transfer_read = true },
-            .{ .compute_shader = true },
-            .{ .transfer = true },
-        );
-
-        // Record acquire barrier on transfer queue
-        self.sync.recordAcquireBarriers(
-            dst_cmd,
-            .{ .shader_write = true },
-            .{ .transfer_read = true },
-            .{ .compute_shader = true },
-            .{ .transfer = true },
-        );
-
-        self.sync.clear();
+        const shader = Use{ .stage = .{ .compute_shader = true }, .access = .{ .shader_write = true } };
+        const transfer = Use{ .stage = .{ .transfer = true }, .access = .{ .transfer_read = true, .transfer_write = true } };
+        const family = self.queue_manager.getCapabilities().transfer_queue_family;
+        try self.handOver(buffer, ctx.compute_queue_family, family, src_cmd, dst_cmd, shader, transfer);
     }
 
-    /// Execute a buffer transfer from transfer queue back to compute queue
+    /// Hand a buffer that a copy filled to the compute queue; the reverse of
+    /// `transferToTransferQueue`.
     pub fn transferToComputeQueue(
         self: *Self,
         ctx: *Context,
@@ -926,35 +777,51 @@ pub const CrossQueueCoordinator = struct {
         src_cmd: *CommandBuffer,
         dst_cmd: *CommandBuffer,
     ) err.Error!void {
-        const caps = self.queue_manager.getCapabilities();
+        const transfer = Use{ .stage = .{ .transfer = true }, .access = .{ .transfer_write = true } };
+        const shader = Use{
+            .stage = .{ .compute_shader = true },
+            .access = .{ .shader_read = true, .shader_write = true, .uniform_read = true },
+        };
+        const family = self.queue_manager.getCapabilities().transfer_queue_family;
+        try self.handOver(buffer, family, ctx.compute_queue_family, src_cmd, dst_cmd, transfer, shader);
+    }
 
-        try self.sync.addBufferTransfer(.{
-            .src_queue_family = caps.transfer_queue_family,
-            .dst_queue_family = ctx.compute_queue_family,
+    const Use = struct { stage: types.PipelineStageFlags, access: types.AccessFlags };
+
+    fn handOver(
+        self: *Self,
+        buffer: types.Buffer,
+        src_family: u32,
+        dst_family: u32,
+        src_cmd: *CommandBuffer,
+        dst_cmd: *CommandBuffer,
+        src: Use,
+        dst: Use,
+    ) err.Error!void {
+        if (src_family == dst_family) {
+            // One queue family: no change of ownership, but the second use
+            // still has to wait for the first.
+            const barrier = types.BufferMemoryBarrier{
+                .src_access_mask = src.access,
+                .dst_access_mask = dst.access,
+                .buffer = buffer,
+                .offset = 0,
+                .size = types.WHOLE_SIZE,
+            };
+            dst_cmd.dispatch.vkCmdPipelineBarrier.?(dst_cmd.handle, src.stage, dst.stage, .{}, 0, null, 1, @ptrCast(&barrier), 0, null);
+            return;
+        }
+        // Transfers that the caller queued in `sync` stay out of this one.
+        var transfers = [_]BufferOwnershipTransfer{.{
+            .src_queue_family = src_family,
+            .dst_queue_family = dst_family,
             .buffer = buffer,
             .offset = 0,
-            .size = std.math.maxInt(u64), // VK_WHOLE_SIZE
-        });
-
-        // Record release barrier on transfer queue
-        self.sync.recordReleaseBarriers(
-            src_cmd,
-            .{ .transfer_write = true },
-            .{ .shader_read = true },
-            .{ .transfer = true },
-            .{ .compute_shader = true },
-        );
-
-        // Record acquire barrier on compute queue
-        self.sync.recordAcquireBarriers(
-            dst_cmd,
-            .{ .transfer_write = true },
-            .{ .shader_read = true },
-            .{ .transfer = true },
-            .{ .compute_shader = true },
-        );
-
-        self.sync.clear();
+            .size = types.WHOLE_SIZE,
+        }};
+        const sync = QueueSync{ .allocator = self.sync.allocator, .buffer_transfers = .fromOwnedSlice(&transfers), .image_transfers = .empty };
+        sync.recordReleaseBarriers(src_cmd, src.access, dst.access, src.stage, dst.stage);
+        sync.recordAcquireBarriers(dst_cmd, src.access, dst.access, src.stage, dst.stage);
     }
 };
 
