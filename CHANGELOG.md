@@ -7,8 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Options.features` requests optional device features: `timeline_semaphore`, `pipeline_statistics`, `push_descriptor` and `dedicated_queues`. They are off by default (ENG-8270).
+- `DescriptorSetLayout.initPushDescriptor`, `Context.supportsApiVersion`, `TimestampQuery.getTicks` and `ticksToNs`, `ErrorContext.at`, `CompilerInfo.deinit`, `SyncMarker` (ENG-8270).
+- A test refers to every public declaration, so that none can fail to compile unnoticed again (ENG-8270).
+- `zig build test-integration` also runs the higher-level features on every Vulkan device of the system. `scripts/test-validated.sh` does this with the Khronos validation layer (ENG-8270).
+
+### Changed
+
+The changed signatures, except for `detectCompilers`, belong to functions that did not compile when used.
+
+- `glsl.detectCompilers` returns a `CompilerInfo` that owns the version text of DXC. Call `deinit` on it (ENG-8270).
+- `TimelineSemaphore.init` returns `FeatureNotPresent` unless the context was created with `Options.features.timeline_semaphore`. No operation on such a semaphore worked before (ENG-8270).
+- `BatchRecorder.fillBuffer`, `copyBuffer` and `updateBuffer`, `UpdateTemplate.update` and `PushDescriptorUpdater.push` return errors (ENG-8270).
+- `AsyncCoordinator` records whole frames: `scheduleCompute` takes a `DispatchConfig` whose `reads` and `writes` name the buffers. `SyncManager.init` takes the coordinator (ENG-8270).
+- `DebugUtils.init` takes only the context (ENG-8270).
+- `ComputeGraph` runs tasks that share a resource in the order in which they were added. A read before a write is no longer a cycle (ENG-8270).
+- `.storage` buffers can hold the arguments of an indirect dispatch (ENG-8270).
+
+### Removed
+
+None of these could be used: the code did not compile, or nothing read it.
+
+- `AsyncCoordinator`: `barrier`, `claimResource`, `releaseResource`, `detectDeadlock`, the option `max_pending_ops`, `ResourceState`, `PendingOperation`, and the operation types `compute` and `barrier` (ENG-8270).
+- `SyncEvent`, and `markSignaled`, `clearFrame` and `getTimelineValue` of `SyncManager`. Use `SyncManager.signal` and `wait` (ENG-8270).
+- `ComputeProfiler`: `PerformanceCounterType`, `PerformanceCounterValue`, `performanceQueriesAvailable` and the option `estimate_bandwidth` (ENG-8270).
+- `recovery.wrapWithRecovery`. Use `withDeviceRecovery` (ENG-8270).
+- `VariantKey` of the shader variants, `HotReloadablePipeline.pending_pipeline`, `ResourceAccess.layout` (ENG-8270).
+- `VkPhysicalDeviceDescriptorIndexingFeatures.descriptor_binding_update_after_bind_pool`, which Vulkan does not have (ENG-8270).
+
 ### Fixed
 
+- 73 public functions did not compile, because nothing had referred to them: Zig compiles a function only when it is used. They are repaired and tested on NVIDIA and lavapipe devices with the validation layer, or removed, see above (ENG-8270).
+  - Batches, the async coordinator, the compute graph and its profiler, `ComputeProfiler`, `QueueManager` and ownership transfers, GPU events, dispatch and transfer barriers.
+  - Descriptor templates and push descriptors, shader variants, hot reload, pipeline cache merging, debug labels and object tags.
+  - `retry`, `DeviceLostHandler` and `DeviceLostChecker`, memory eviction, and the printing of error contexts, traces and summaries.
+- `glsl` could never start a compiler. GLSL and HLSL compile now, each compilation has private temporary files, and the shader cache takes all options into account and keeps to its limits (ENG-8270).
+- Wrong constants: `VK_DEPENDENCY_DEVICE_GROUP_BIT`, the video codec operations, five video structure types, the two structure types of cooperative matrices, which were swapped, and the shader stage bits `all` and `all_graphics` (ENG-8270).
+- The last four descriptor indexing features, from `descriptor_binding_update_unused_while_pending` on, were read from the wrong place (ENG-8270).
+- `PhysicalDeviceHandle.getName` returned a slice of memory that was no longer valid (ENG-8270).
+- `MemoryBudgetMonitor.initPolling` follows `notify_on_change_only = false` (ENG-8270).
+- Elapsed times of timestamp queries no longer lose digits, and a failed query no longer frees its results twice (ENG-8270).
+- `PipelineCache.getData` returns the length that the driver wrote. `ShaderModule.initFromBytes` accepts bytes of any alignment. More than 32 specialization constants are no longer cut off (ENG-8270).
+- `MultiDeviceContext.createAllContexts` freed a slice of the wrong length, and `DevicePool.init` returns `NoComputeQueue` when no device can be used (ENG-8270).
+- The examples `compute_graph`, `mock_testing` and `shader_compiler` are part of `zig build examples` (ENG-8270).
 - `parallelShaderPrecompile`, `parallelContextCreate`, `parallelCommandRecord` and `parallelBufferCopy` left results unwritten, without an error, when the thread pool was nearly full or was shutting down. The calling thread now does the work that the pool does not take. The chunks have even sizes: of 127 items, the last chunk had 64 (ENG-8274).
 - `zig build test` runs the tests of `parallel`, which it left out (ENG-8274).
 
