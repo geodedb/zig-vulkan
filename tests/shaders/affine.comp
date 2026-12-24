@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2024-2025 CodePros
+//
+// dst[i] = src[i] * factor + add, for the device tests. Both bindings may be
+// the same buffer. affine_x2.spv and affine_x3.spv differ in the default factor:
+//   glslangValidator -V --target-env vulkan1.0 -DFACTOR=2 -o affine_x2.spv affine.comp
+//   glslangValidator -V --target-env vulkan1.0 -DFACTOR=3 -o affine_x3.spv affine.comp
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint factor = FACTOR;
+
+layout(set = 0, binding = 0) buffer Src { uint src[]; };
+layout(set = 0, binding = 1) buffer Dst { uint dst[]; };
+
+layout(push_constant) uniform Params {
+    uint count;
+    uint add;
+};
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < count) dst[i] = src[i] * factor + add;
+}

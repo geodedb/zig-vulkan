@@ -275,12 +275,30 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_integration_tests = b.addRunArtifact(integration_tests);
+    // What the tests find depends on the drivers, which the cache does not know.
+    run_integration_tests.has_side_effects = true;
     integration_test_step.dependOn(&run_integration_tests.step);
+
+    // The higher-level features, on every device of the system
+    const device_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/device_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "vulkan", .module = vulkan_mod },
+            },
+        }),
+    });
+    const run_device_tests = b.addRunArtifact(device_tests);
+    run_device_tests.has_side_effects = true;
+    integration_test_step.dependOn(&run_device_tests.step);
 
     // Compiles the unit and integration tests without running them, so that
     // targets other than the host can be checked with -Dtarget.
     const test_compile_step = b.step("test-compile", "Compile all tests without running them");
-    for ([_]*std.Build.Step.Compile{ lib_tests, disabled_obs_tests, enabled_obs_tests, integration_tests }) |tests| {
+    for ([_]*std.Build.Step.Compile{ lib_tests, disabled_obs_tests, enabled_obs_tests, integration_tests, device_tests }) |tests| {
         test_compile_step.dependOn(&tests.step);
     }
     if (parallel_tests) |tests| test_compile_step.dependOn(&tests.step);

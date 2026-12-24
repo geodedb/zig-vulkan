@@ -20,6 +20,11 @@ fn getIo() std.Io {
 const skip_message = "Vulkan not available - skipping integration test";
 
 // Test that probing works without errors
+test "all devices stay available" {
+    try @import("keep_drivers.zig").keep();
+    for (0..20) |_| try @import("keep_drivers.zig").keep();
+}
+
 test "probe system for Vulkan availability" {
     var result = vulkan.probe(std.testing.allocator);
     defer result.deinit(std.testing.allocator);
@@ -1124,43 +1129,20 @@ test "timeline semaphore" {
         return;
     }
 
-    var ctx = vulkan.Context.init(std.testing.allocator, .{}) catch |e| {
-        if (e == vulkan.Error.NoDevices or e == vulkan.Error.NoComputeQueue) {
-            return;
-        }
-        return e;
+    var ctx = vulkan.Context.init(std.testing.allocator, .{
+        .features = .{ .timeline_semaphore = true },
+    }) catch |e| switch (e) {
+        error.NoDevices, error.NoComputeQueue, error.FeatureNotPresent, error.IncompatibleDriver => return,
+        else => return e,
     };
     defer ctx.deinit();
 
-    // Try to create timeline semaphore (may fail if extension not supported)
-    var timeline = vulkan.TimelineSemaphore.init(&ctx, 0) catch {
-        std.debug.print("\nTimeline semaphores not supported - skipping\n", .{});
-        return;
-    };
+    var timeline = try vulkan.TimelineSemaphore.init(&ctx, 0);
     defer timeline.deinit();
-
-    // Check initial value
-    const value = timeline.getValue() catch {
-        std.debug.print("\nFailed to get timeline value\n", .{});
-        return;
-    };
-    try std.testing.expect(value == 0);
-
-    // Signal to a new value
-    timeline.signal(1) catch {
-        std.debug.print("\nFailed to signal timeline\n", .{});
-        return;
-    };
-
-    // Wait for the value
-    const completed = timeline.wait(1, 1_000_000_000) catch {
-        std.debug.print("\nTimeline wait failed\n", .{});
-        return;
-    };
-    _ = completed; // Wait completed or timed out
-
-    const new_value = timeline.getValue() catch 0;
-    try std.testing.expect(new_value >= 1);
+    try std.testing.expectEqual(0, try timeline.getValue());
+    try timeline.signal(1);
+    try std.testing.expect(try timeline.wait(1, 1_000_000_000));
+    try std.testing.expectEqual(1, try timeline.getValue());
 
     std.debug.print("\nTimeline semaphore test passed\n", .{});
 }
