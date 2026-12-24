@@ -427,7 +427,7 @@ pub const Transfer = struct {
             cmd,
             src_stage,
             dst_stage,
-            0,
+            .{},
             0,
             null,
             1,
@@ -509,7 +509,8 @@ pub const Transfer = struct {
 /// Get Vulkan buffer usage flags for a usage pattern
 fn getVkUsage(usage: BufferUsage) types.BufferUsageFlags {
     return switch (usage) {
-        .storage => .{ .storage_buffer = true, .transfer_src = true, .transfer_dst = true },
+        // Also for the arguments of an indirect dispatch, which shaders may write.
+        .storage => .{ .storage_buffer = true, .indirect_buffer = true, .transfer_src = true, .transfer_dst = true },
         .uniform => .{ .uniform_buffer = true, .transfer_dst = true },
         .staging => .{ .transfer_src = true },
         .readback => .{ .transfer_dst = true },
@@ -533,6 +534,7 @@ fn getMemUsage(usage: BufferUsage) mem_alloc.MemoryUsage {
 test "getVkUsage returns correct flags" {
     const storage = getVkUsage(.storage);
     try std.testing.expect(storage.storage_buffer);
+    try std.testing.expect(storage.indirect_buffer);
     try std.testing.expect(storage.transfer_src);
     try std.testing.expect(storage.transfer_dst);
 
@@ -835,7 +837,7 @@ pub const PooledTransfer = struct {
             cmd,
             src_stage,
             dst_stage,
-            0,
+            .{},
             0,
             null,
             1,

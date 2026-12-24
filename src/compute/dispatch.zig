@@ -144,6 +144,10 @@ pub const ComputeDispatcher = struct {
     }
 
     /// Calculate optimal dispatch parameters for given dimensions
+    ///
+    /// The shader must have the returned workgroup size as its `local_size`.
+    /// A dispatch that needs more workgroups than the device allows in one
+    /// dimension is cut off at that limit; compare `totalInvocations`.
     pub fn calculateDispatch(
         self: Self,
         dims: DispatchDimensions,
@@ -152,9 +156,9 @@ pub const ComputeDispatcher = struct {
         const wg = preferred_workgroup orelse self.optimalWorkgroupSize(dims);
 
         // Calculate number of workgroups (round up)
-        const groups_x = (dims.total_x + wg.x - 1) / wg.x;
-        const groups_y = (dims.total_y + wg.y - 1) / wg.y;
-        const groups_z = (dims.total_z + wg.z - 1) / wg.z;
+        const groups_x = groupCount(dims.total_x, wg.x);
+        const groups_y = groupCount(dims.total_y, wg.y);
+        const groups_z = groupCount(dims.total_z, wg.z);
 
         // Clamp to device limits
         const final_x = @min(groups_x, self.max_compute_workgroup_count[0]);
@@ -170,6 +174,10 @@ pub const ComputeDispatcher = struct {
                 (dims.total_y % wg.y == 0) and
                 (dims.total_z % wg.z == 0),
         };
+    }
+
+    fn groupCount(total: u32, size: u32) u32 {
+        return total / size + @intFromBool(total % size != 0);
     }
 
     /// Get optimal workgroup size for given dimensions
@@ -209,7 +217,9 @@ pub const ComputeDispatcher = struct {
     /// Dispatch 1D compute work
     ///
     /// Automatically calculates workgroup count for the given element count.
-    /// The shader should use gl_GlobalInvocationID.x to index elements.
+    /// The shader should use gl_GlobalInvocationID.x to index elements, and its
+    /// local size must be the one that `optimalWorkgroupSize` gives, 256 on
+    /// most devices. Use `dispatchWithWorkgroup` for any other shader.
     pub fn dispatch1D(
         self: Self,
         cmd: types.CommandBuffer,
@@ -297,14 +307,15 @@ pub const ComputeDispatcher = struct {
     pub fn barrierComputeToCompute(self: Self, cmd: types.CommandBuffer) void {
         const memory_barrier = types.MemoryBarrier{
             .src_access_mask = .{ .shader_write = true },
-            .dst_access_mask = .{ .shader_read = true },
+            // A second pass that only writes must not overtake the first.
+            .dst_access_mask = .{ .shader_read = true, .shader_write = true },
         };
 
         self.dispatch.vkCmdPipelineBarrier.?(
             cmd,
             .{ .compute_shader = true },
             .{ .compute_shader = true },
-            0,
+            .{},
             1,
             @ptrCast(&memory_barrier),
             0,
@@ -318,14 +329,20 @@ pub const ComputeDispatcher = struct {
     pub fn barrierFull(self: Self, cmd: types.CommandBuffer) void {
         const memory_barrier = types.MemoryBarrier{
             .src_access_mask = .{ .shader_write = true, .transfer_write = true },
-            .dst_access_mask = .{ .shader_read = true, .transfer_read = true, .host_read = true },
+            .dst_access_mask = .{
+                .shader_read = true,
+                .shader_write = true,
+                .transfer_read = true,
+                .transfer_write = true,
+                .host_read = true,
+            },
         };
 
         self.dispatch.vkCmdPipelineBarrier.?(
             cmd,
             .{ .compute_shader = true, .transfer = true },
             .{ .compute_shader = true, .transfer = true, .host = true },
-            0,
+            .{},
             1,
             @ptrCast(&memory_barrier),
             0,
@@ -418,6 +435,22 @@ test "WorkgroupSize calculations" {
 test "DispatchDimensions calculations" {
     const dims = DispatchDimensions.dim2D(1920, 1080);
     try std.testing.expectEqual(@as(u64, 1920 * 1080), dims.totalElements());
+}
+
+test "ENG-8270 workgroup counts round up without overflow" {
+    const dispatcher = ComputeDispatcher{
+        .device = undefined,
+        .dispatch = .{},
+        .max_workgroup_size = @splat(1024),
+        .max_workgroup_invocations = 1024,
+        .max_compute_workgroup_count = @splat(std.math.maxInt(u32)),
+        .subgroup_size = 32,
+    };
+    const huge = dispatcher.calculateDispatch(.dim1D(std.math.maxInt(u32)), .size1D(64));
+    try std.testing.expectEqual(1 << 26, huge.groups_x);
+    try std.testing.expect(!huge.is_exact);
+    try std.testing.expectEqual(2, dispatcher.calculateDispatch(.dim1D(65), .size1D(64)).groups_x);
+    try std.testing.expectEqual(1, dispatcher.calculateDispatch(.dim1D(64), .size1D(64)).groups_x);
 }
 
 test "DispatchParams calculations" {
