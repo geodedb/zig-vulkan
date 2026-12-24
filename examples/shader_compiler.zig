@@ -101,7 +101,7 @@ pub fn main() !void {
 
         // Validate the output
         const validation = vulkan.validateSpirv(result.spirv);
-        std.debug.print("  SPIR-V valid: {}\n", .{validation.is_valid});
+        std.debug.print("  SPIR-V valid: {}\n", .{validation == .valid});
     }
 
     std.debug.print("\nExample completed.\n", .{});

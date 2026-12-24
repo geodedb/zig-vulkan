@@ -317,6 +317,24 @@ pub fn build(b: *std.Build) void {
 
     const examples_step = b.step("examples", "Build all examples");
 
+    // Examples without anything of their own to set up
+    for ([_][]const u8{ "compute_graph", "mock_testing", "shader_compiler" }) |name| {
+        const exe = b.addExecutable(.{
+            .name = name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.fmt("examples/{s}.zig", .{name})),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "vulkan", .module = vulkan_mod },
+                },
+            }),
+        });
+        b.installArtifact(exe);
+        examples_step.dependOn(&exe.step);
+    }
+
     // Vector Add example
     const vector_add_exe = b.addExecutable(.{
         .name = "vector_add",

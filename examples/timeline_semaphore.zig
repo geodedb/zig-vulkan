@@ -36,10 +36,10 @@ pub fn main() !void {
         return;
     }
 
-    // Create context with Vulkan 1.2 for timeline semaphores
+    // Timeline semaphores are a feature of Vulkan 1.2 that has to be requested
     var ctx = vulkan.Context.init(allocator, .{
         .app_name = "timeline_semaphore_example",
-        .min_api_version = vulkan.vk.API_VERSION_1_2, // Timeline semaphores require 1.2
+        .features = .{ .timeline_semaphore = true, .dedicated_queues = true },
     }) catch |e| {
         std.debug.print("Failed to create context: {s}\n", .{vulkan.vk.describe(e)});
         std.debug.print("Note: Timeline semaphores require Vulkan 1.2+\n", .{});
