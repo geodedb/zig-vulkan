@@ -910,6 +910,8 @@ pub const MemoryBudgetMonitor = struct {
     poll_interval_ms: u64 = 100,
     callback: ?MemoryStatusCallback = null,
     callback_user_data: ?*anyopaque = null,
+    /// Call the callback only when the level changes, not at every check
+    notify_on_change_only: bool = true,
     last_status: ?MemoryStatus = null,
     /// Monotonic time in nanoseconds. 64 bits, because not every target and
     /// compiler backend has 128-bit atomics.
@@ -969,6 +971,7 @@ pub const MemoryBudgetMonitor = struct {
             .poll_interval_ms = config.poll_interval_ms,
             .callback = config.callback,
             .callback_user_data = config.user_data,
+            .notify_on_change_only = config.notify_on_change_only,
         };
     }
 
@@ -1045,7 +1048,7 @@ pub const MemoryBudgetMonitor = struct {
 
         // Call callback while holding lock (callback should be quick)
         if (self.callback) |cb| {
-            if (changed or self.last_status == null) {
+            if (changed or !self.notify_on_change_only) {
                 cb(status, self.callback_user_data);
             }
         }
@@ -1064,9 +1067,8 @@ pub const MemoryBudgetMonitor = struct {
         }
 
         self.stop_polling.store(false, .release);
-        // daemon: GPU fence polling thread. Blocks on vkWaitForFences which
-        // can sleep indefinitely. Not a thread-pool candidate — a blocked
-        // wait has no cooperative reschedule on a bounded pool.
+        // daemon: it sleeps between the checks for as long as the monitor
+        // polls, and would keep a thread of a bounded pool all that time.
         self.polling_thread = try std.Thread.spawn(.{}, pollingThreadFn, .{self});
     }
 
