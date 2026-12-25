@@ -7,6 +7,7 @@
 const std = @import("std");
 const vulkan = @import("vulkan");
 const keep_drivers = @import("../keep_drivers.zig");
+const binary_semaphores = @import("binary_semaphores.zig");
 const types = vulkan.vk.types;
 
 pub const allocator = std.testing.allocator;
@@ -47,6 +48,9 @@ pub fn onEachDevice(options: vulkan.Options, run: *const fn (*vulkan.Context) an
         };
         defer ctx.deinit();
         count += 1;
+        const validated = keep_drivers.isValidated();
+        if (validated) binary_semaphores.install(&ctx);
+        defer if (validated) binary_semaphores.remove();
         try run(&ctx);
     }
     if (count == 0) return error.SkipZigTest;

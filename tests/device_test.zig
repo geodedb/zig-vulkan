@@ -6,6 +6,8 @@
 //! validation layer.
 
 test {
+    _ = @import("keep_drivers.zig");
+    _ = @import("device/binary_semaphores.zig");
     _ = @import("device/commands_test.zig");
     _ = @import("device/async_test.zig");
     _ = @import("device/graph_test.zig");

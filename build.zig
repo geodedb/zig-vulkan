@@ -264,6 +264,7 @@ pub fn build(b: *std.Build) void {
     const integration_test_step = b.step("test-integration", "Run integration tests (requires Vulkan)");
 
     const integration_tests = b.addTest(.{
+        .name = "integration-tests",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/integration.zig"),
             .target = target,
@@ -281,6 +282,7 @@ pub fn build(b: *std.Build) void {
 
     // The higher-level features, on every device of the system
     const device_tests = b.addTest(.{
+        .name = "device-tests",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/device_test.zig"),
             .target = target,
@@ -294,6 +296,13 @@ pub fn build(b: *std.Build) void {
     const run_device_tests = b.addRunArtifact(device_tests);
     run_device_tests.has_side_effects = true;
     integration_test_step.dependOn(&run_device_tests.step);
+
+    // For scripts/test-validated.sh, which runs them by itself
+    const install_tests_step = b.step("install-tests", "Install the integration tests as programs in tests/");
+    for ([_]*std.Build.Step.Compile{ integration_tests, device_tests }) |tests| {
+        const install = b.addInstallArtifact(tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } });
+        install_tests_step.dependOn(&install.step);
+    }
 
     // Compiles the unit and integration tests without running them, so that
     // targets other than the host can be checked with -Dtarget.

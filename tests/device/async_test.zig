@@ -74,6 +74,83 @@ fn expectCallback(sync: *vulkan.SyncManager) !void {
     try std.testing.expectError(error.SyncPointNotFound, sync.wait("nothing"));
 }
 
+test "ENG-8270 a buffer written outside goes to the transfer queue" {
+    try kit_mod.onEachDevice(.{ .features = all_queues }, struct {
+        fn run(ctx: *vulkan.Context) !void {
+            var kit = try Kit.init(ctx);
+            defer kit.deinit();
+            var coordinator = try vulkan.AsyncCoordinator.init(ctx, kit_mod.allocator, .{});
+            defer coordinator.deinit();
+            try kit_mod.runCommands(ctx, step, .{ &kit, try kit.descriptorSet(0, 1) });
+            try coordinator.declareOwner(&kit.buffers[1], .compute);
+            try coordinator.beginFrame();
+            try coordinator.scheduleTransfer(&kit.buffers[1], &kit.readback, .download);
+            try coordinator.endFrame();
+            try coordinator.waitAll();
+            try kit.expectReadback(2, 1);
+        }
+
+        fn step(cmd: types.CommandBuffer, kit: *Kit, set: types.DescriptorSet) !void {
+            const dispatch = kit.ctx.device_dispatch;
+            vulkan.Transfer.copy(dispatch, cmd, kit.staging, kit.buffers[0], null);
+            vulkan.Transfer.barrierTransferToCompute(dispatch, cmd, kit.buffers[0]);
+            kit.pipeline.bind(cmd);
+            kit.pipeline.bindDescriptorSet(cmd, set);
+            kit.pipeline.pushConstants(cmd, kit_mod.Push, &kit_mod.push);
+            kit.pipeline.dispatch(cmd, kit_mod.group_count, 1, 1);
+        }
+    }.run);
+}
+
+test "ENG-8270 an uploaded buffer is read by a shader and as arguments" {
+    try kit_mod.onEachDevice(.{ .features = all_queues }, struct {
+        fn run(ctx: *vulkan.Context) !void {
+            var kit = try Kit.init(ctx);
+            defer kit.deinit();
+            var coordinator = try vulkan.AsyncCoordinator.init(ctx, kit_mod.allocator, .{});
+            defer coordinator.deinit();
+            // The arguments of the second dispatch, and the input of the first
+            var words: [kit_mod.item_count]u32 = undefined;
+            for (&words, 0..) |*word, i| word.* = @intCast(i);
+            words[0..3].* = .{ kit_mod.group_count, 1, 1 };
+            try kit.staging.writeSlice(u32, &words);
+            const sets = [_]types.DescriptorSet{ try kit.descriptorSet(0, 1), try kit.descriptorSet(1, 2) };
+
+            try coordinator.beginFrame();
+            try coordinator.scheduleTransfer(&kit.staging, &kit.buffers[0], .upload);
+            try coordinator.scheduleCompute(.{
+                .pipeline = kit.pipeline.pipeline,
+                .layout = kit.pipeline.layout,
+                .descriptor_sets = &.{sets[0]},
+                .push_constants = std.mem.asBytes(&kit_mod.push),
+                .workgroups = .{ kit_mod.group_count, 1, 1 },
+                .reads = &.{Access.read(kit.buffer(0))},
+                .writes = &.{Access.write(kit.buffer(1))},
+            });
+            const cmd = try coordinator.beginCompute(&.{&.{
+                Access.read(kit.buffer(1)),
+                Access.write(kit.buffer(2)),
+                .{
+                    .resource = .{ .buffer = kit.buffer(0) },
+                    .stage = .{ .draw_indirect = true },
+                    .access = .{ .indirect_command_read = true },
+                },
+            }});
+            kit.pipeline.bind(cmd);
+            kit.pipeline.bindDescriptorSet(cmd, sets[1]);
+            kit.pipeline.pushConstants(cmd, kit_mod.Push, &kit_mod.push);
+            ctx.device_dispatch.vkCmdDispatchIndirect.?(cmd, kit.buffer(0), 0);
+            try coordinator.scheduleTransfer(&kit.buffers[2], &kit.readback, .download);
+            try coordinator.endFrame();
+            try coordinator.waitAll();
+
+            var values: [kit_mod.item_count]u32 = undefined;
+            try kit.readback.readSlice(u32, &values);
+            for (values, words) |value, word| try std.testing.expectEqual(word * 4 + 3, value);
+        }
+    }.run);
+}
+
 test "ENG-8270 a coordinator can be freed while frames run" {
     try kit_mod.onEachDevice(.{ .features = all_queues }, struct {
         fn run(ctx: *vulkan.Context) !void {
