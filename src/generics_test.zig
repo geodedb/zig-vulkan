@@ -97,3 +97,54 @@ test "ENG-8270 spans take the request types that they document" {
     vulkan.observability.endClientSpan(vulkan.observability.startClientSpan(typed), 200);
     vulkan.observability.endServerSpan(vulkan.observability.startServerSpan(typed), 200);
 }
+
+test "ENG-8270 logged errors come back and are in the trace" {
+    const vk_error = @import("vk/error.zig");
+    const log = vk_error.ErrorLog.global();
+    try testing.expect(log.isEnabled());
+    try testing.expectEqual(error.OutOfDeviceMemory, vk_error.logError(error.OutOfDeviceMemory, "no memory", "64 MB"));
+    try testing.expectEqualStrings("no memory", log.currentTrace().latest().?.message);
+    try testing.expectEqual(error.DeviceLost, vk_error.logVkError(.error_device_lost, "submit", null));
+    try testing.expectEqual(.error_device_lost, log.currentTrace().latest().?.vk_result.?);
+}
+
+test "ENG-8270 a dispatch with push constants binds and counts" {
+    var ctx = fake.context(testing.allocator);
+    ctx.device_properties.limits.max_compute_work_group_size = .{ 64, 64, 64 };
+    ctx.device_properties.limits.max_compute_work_group_invocations = 64;
+    ctx.device_properties.limits.max_compute_work_group_count = .{ 1000, 1000, 1000 };
+    const dispatcher = vulkan.ComputeDispatcher.init(&ctx);
+    const Push = extern struct { count: u32, add: u32 };
+    const pipeline = vulkan.ComputePipeline{
+        .pipeline = @ptrFromInt(0x100),
+        .layout = @ptrFromInt(0x200),
+        .device = ctx.device,
+        .device_dispatch = ctx.device_dispatch,
+    };
+    dispatcher.dispatch1DWithPushConstants(fake.commandBuffer(), pipeline, 129, @ptrFromInt(0x300), Push, &.{ .count = 129, .add = 1 });
+    try fake.expectCommands(&.{ .bind_pipeline, .bind_sets, .push_constants, .dispatch });
+    try testing.expectEqual(@sizeOf(Push), fake.commands()[2].command.push_constants);
+    const groups = dispatcher.calculateDispatch(.dim1D(129), null);
+    try testing.expectEqual([3]u32{ groups.groups_x, 1, 1 }, fake.commands()[3].command.dispatch);
+}
+
+test "ENG-8270 a summary of the devices can be printed" {
+    const multi_device = @import("compute/multi_device.zig");
+    var device = std.mem.zeroInit(multi_device.PhysicalDeviceHandle, .{
+        .handle = @as(vulkan.vk.types.PhysicalDevice, @ptrFromInt(0x100)),
+        .instance = @as(vulkan.vk.types.Instance, @ptrFromInt(0x200)),
+        .allocator = testing.allocator,
+        .compute_queue_family = @as(?u32, 0),
+    });
+    device.properties.device_type = .discrete_gpu;
+    device.properties.device_name[0..4].* = "fake".*;
+    device.memory_properties.memory_heap_count = 1;
+    device.memory_properties.memory_heaps[0] = .{ .size = 2 << 20, .flags = .{ .device_local = true } };
+    var devices = [_]multi_device.PhysicalDeviceHandle{device};
+    var context: multi_device.MultiDeviceContext = undefined;
+    context.devices = &devices;
+    var text: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer text.deinit();
+    try context.printSummary(&text.writer);
+    try expectText(&text, &.{ "Found 1 Vulkan device(s)", "[0] fake", "discrete_gpu, Memory: 2 MB", "Compute: yes, Timestamps: no" });
+}
