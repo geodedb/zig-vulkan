@@ -829,6 +829,10 @@ pub const CrossQueueCoordinator = struct {
 // Tests
 // =============================================================================
 
+test {
+    _ = @import("queue_test.zig");
+}
+
 test "BufferOwnershipTransfer isNeeded" {
     const transfer_needed = BufferOwnershipTransfer{
         .src_queue_family = 0,

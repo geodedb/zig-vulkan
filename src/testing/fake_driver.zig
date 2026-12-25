@@ -16,6 +16,11 @@ pub const State = struct {
     instance_extensions: []const []const u8 = &.{},
     device_extensions: []const []const u8 = &.{},
     device_count: u32 = 1,
+    /// The version and the optional features of the devices
+    api_version: u32 = 0,
+    timeline_semaphore: bool = false,
+    pipeline_statistics: bool = false,
+    queue_families: []const types.QueueFlags = &.{.{ .compute = true }},
     map_result: types.Result = .success,
     allocate_result: types.Result = .success,
     bind_result: types.Result = .success,
@@ -48,6 +53,11 @@ pub const State = struct {
     instance_flags: u32 = 0,
     enabled_instance_extensions: Names = .{},
     enabled_device_extensions: Names = .{},
+    /// What the last device was created with
+    enabled_timeline_semaphore: bool = false,
+    enabled_pipeline_statistics: bool = false,
+    created_families: [4]u32 = undefined,
+    created_family_count: usize = 0,
 };
 
 /// Copies of extension names, which only live as long as the create call.
@@ -171,6 +181,19 @@ fn listExtensions(names: []const []const u8, count: *u32, out: ?[*]types.Extensi
     return .success;
 }
 
+const Chained = extern struct { s_type: types.StructureType, p_next: ?*anyopaque };
+
+/// The timeline semaphore features in a `p_next` chain
+fn findTimelineFeatures(chain: ?*const anyopaque) ?*types.PhysicalDeviceTimelineSemaphoreFeatures {
+    var link = chain;
+    while (link) |pointer| {
+        const each: *const Chained = @ptrCast(@alignCast(pointer));
+        if (each.s_type == .physical_device_timeline_semaphore_features) return @ptrCast(@alignCast(@constCast(pointer)));
+        link = each.p_next;
+    }
+    return null;
+}
+
 const memory_base = 0x70000;
 
 const functions = struct {
@@ -201,16 +224,23 @@ const functions = struct {
     }
     pub fn vkGetPhysicalDeviceProperties(_: types.PhysicalDevice, out: *types.PhysicalDeviceProperties) callconv(.c) void {
         out.* = std.mem.zeroes(types.PhysicalDeviceProperties);
+        out.api_version = state.api_version;
         out.device_type = .discrete_gpu;
         out.limits.max_per_stage_descriptor_storage_buffers = 16;
     }
-    pub fn vkGetPhysicalDeviceFeatures(_: types.PhysicalDevice, _: *types.PhysicalDeviceFeatures) callconv(.c) void {}
+    pub fn vkGetPhysicalDeviceFeatures(_: types.PhysicalDevice, out: *types.PhysicalDeviceFeatures) callconv(.c) void {
+        out.* = .{ .pipeline_statistics_query = @intFromBool(state.pipeline_statistics) };
+    }
+    pub fn vkGetPhysicalDeviceFeatures2(_: types.PhysicalDevice, out: *types.PhysicalDeviceFeatures2) callconv(.c) void {
+        if (findTimelineFeatures(out.p_next)) |timeline| timeline.timeline_semaphore = @intFromBool(state.timeline_semaphore);
+    }
     pub fn vkGetPhysicalDeviceQueueFamilyProperties(_: types.PhysicalDevice, count: *u32, out: ?[*]types.QueueFamilyProperties) callconv(.c) void {
-        count.* = 1;
-        if (out) |families| {
-            families[0] = std.mem.zeroes(types.QueueFamilyProperties);
-            families[0].queue_flags.compute = true;
-            families[0].queue_count = 1;
+        count.* = @intCast(state.queue_families.len);
+        const families = out orelse return;
+        for (state.queue_families, families) |flags, *family| {
+            family.* = std.mem.zeroes(types.QueueFamilyProperties);
+            family.queue_flags = flags;
+            family.queue_count = 1;
         }
     }
     pub fn vkGetPhysicalDeviceMemoryProperties(_: types.PhysicalDevice, out: *types.PhysicalDeviceMemoryProperties) callconv(.c) void {
@@ -221,6 +251,10 @@ const functions = struct {
     }
     pub fn vkCreateDevice(_: types.PhysicalDevice, info: *const types.DeviceCreateInfo, _: ?*const anyopaque, out: *types.Device) callconv(.c) types.Result {
         state.enabled_device_extensions = .copy(info.enabled_extension_count, info.pp_enabled_extension_names);
+        state.enabled_timeline_semaphore = if (findTimelineFeatures(info.p_next)) |timeline| timeline.timeline_semaphore != 0 else false;
+        state.enabled_pipeline_statistics = if (info.p_enabled_features) |enabled| enabled.pipeline_statistics_query != 0 else false;
+        state.created_family_count = info.queue_create_info_count;
+        for (state.created_families[0..state.created_family_count], info.p_queue_create_infos) |*family, queue| family.* = queue.queue_family_index;
         state.devices_live += 1;
         state.devices_created += 1;
         out.* = fakeHandle(types.Device, 0x4000);

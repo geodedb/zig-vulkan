@@ -128,6 +128,10 @@ fn checkSupport(dispatch: loader.InstanceDispatch, request: Request) err.Error!v
     }
 }
 
+test {
+    _ = @import("device_features_test.zig");
+}
+
 test "ENG-8270 extra queues come from families of their own" {
     const Flags = types.QueueFlags;
     const family = struct {

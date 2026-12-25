@@ -148,3 +148,18 @@ test "ENG-8270 a summary of the devices can be printed" {
     try context.printSummary(&text.writer);
     try expectText(&text, &.{ "Found 1 Vulkan device(s)", "[0] fake", "discrete_gpu, Memory: 2 MB", "Compute: yes, Timestamps: no" });
 }
+
+test "ENG-8270 typed data goes through a pooled buffer" {
+    var ctx = fake.context(testing.allocator);
+    ctx.device_properties.limits.max_storage_buffer_range = 1 << 20;
+    var pool = vulkan.PooledAllocator.init(ctx.device, ctx.device_dispatch, ctx.memory_properties, testing.allocator, .{});
+    defer pool.deinit();
+    var buffer = try vulkan.PooledBuffer.init(&pool, &ctx, 64, .staging);
+    defer buffer.deinit(&pool);
+    try buffer.writeSlice(u32, &.{ 1, 2, 3 });
+    var values: [3]u32 = undefined;
+    try buffer.readSlice(u32, &values);
+    try testing.expectEqual([_]u32{ 1, 2, 3 }, values);
+    const too_long: [17]u32 = @splat(0);
+    try testing.expectError(error.InvalidArgument, buffer.writeSlice(u32, &too_long));
+}

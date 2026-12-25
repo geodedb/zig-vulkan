@@ -12,8 +12,10 @@ const fake_driver = @import("fake_driver.zig");
 
 pub const compute_family = 0;
 pub const transfer_family = 1;
+pub const async_compute_family = 2;
 pub const compute_queue: types.Queue = @ptrFromInt(0x5000);
 pub const transfer_queue: types.Queue = @ptrFromInt(0x5100);
+pub const async_compute_queue: types.Queue = @ptrFromInt(0x5200);
 
 pub const Barrier = struct {
     src_stage: types.PipelineStageFlags,
@@ -22,6 +24,10 @@ pub const Barrier = struct {
     dst_access: types.AccessFlags = .{},
     /// Set for a buffer barrier
     buffer: ?types.Buffer = null,
+    /// Set for an image barrier
+    image: ?types.Image = null,
+    /// How many barriers the command has; the rest describes the first
+    count: u32 = 1,
     src_family: u32 = types.QUEUE_FAMILY_IGNORED,
     dst_family: u32 = types.QUEUE_FAMILY_IGNORED,
 };
@@ -86,11 +92,19 @@ pub const State = struct {
     template_entries: [8]types.DescriptorUpdateTemplateEntry = undefined,
     template_entry_count: usize = 0,
     template_buffers: [8]types.DescriptorBufferInfo = undefined,
+    /// The queue family of each command pool, in the order of creation
+    pools: [8]Pool = undefined,
+    pool_count: usize = 0,
+    /// Queues that somebody waited for
+    idle_queues: [8]types.Queue = undefined,
+    idle_queue_count: usize = 0,
     pushes: [8]Push = undefined,
     push_count: usize = 0,
     /// The size of the pipeline cache at the first and the second question
     cache_sizes: [2]usize = .{ 0, 0 },
 };
+
+pub const Pool = struct { handle: types.CommandPool, family: u32 };
 
 pub const Bytes = struct {
     buffer: [512]u8 = undefined,
@@ -170,6 +184,12 @@ pub fn submits() []const Submit {
     return state.submits[0..state.submit_count];
 }
 
+/// The queue family that a command pool was created for
+pub fn poolFamily(pool: types.CommandPool) ?u32 {
+    for (state.pools[0..state.pool_count]) |known| if (known.handle == pool) return known.family;
+    return null;
+}
+
 /// Forget the commands so far.
 pub fn clearCommands() void {
     state.entry_count = 0;
@@ -218,8 +238,31 @@ fn timeline(semaphore: types.Semaphore) *u64 {
 }
 
 const functions = struct {
-    pub fn vkCreateCommandPool(_: types.Device, _: *const types.CommandPoolCreateInfo, _: ?*const anyopaque, out: *types.CommandPool) callconv(.c) types.Result {
-        return create(types.CommandPool, out);
+    pub fn vkGetPhysicalDeviceQueueFamilyProperties(_: types.PhysicalDevice, family_count: *u32, out: ?[*]types.QueueFamilyProperties) callconv(.c) void {
+        const flags = [_]types.QueueFlags{ .{ .graphics = true, .compute = true, .transfer = true }, .{ .transfer = true }, .{ .compute = true, .transfer = true } };
+        family_count.* = flags.len;
+        const families = out orelse return;
+        for (flags, families[0..flags.len]) |each, *family| {
+            family.* = std.mem.zeroes(types.QueueFamilyProperties);
+            family.queue_flags = each;
+            family.queue_count = 1;
+        }
+    }
+    pub fn vkGetDeviceQueue(_: types.Device, family: u32, _: u32, out: *types.Queue) callconv(.c) void {
+        out.* = ([_]types.Queue{ compute_queue, transfer_queue, async_compute_queue })[family];
+    }
+    pub fn vkQueueWaitIdle(queue: types.Queue) callconv(.c) types.Result {
+        if (state.idle_result != .success) return state.idle_result;
+        state.idle_queues[state.idle_queue_count] = queue;
+        state.idle_queue_count += 1;
+        return .success;
+    }
+    pub fn vkCreateCommandPool(_: types.Device, info: *const types.CommandPoolCreateInfo, _: ?*const anyopaque, out: *types.CommandPool) callconv(.c) types.Result {
+        const result = create(types.CommandPool, out);
+        if (result != .success) return result;
+        state.pools[state.pool_count] = .{ .handle = out.*, .family = info.queue_family_index };
+        state.pool_count += 1;
+        return .success;
     }
     pub fn vkDestroyCommandPool(_: types.Device, _: types.CommandPool, _: ?*const anyopaque) callconv(.c) void {
         state.objects_live -= 1;
@@ -301,8 +344,8 @@ const functions = struct {
         return .success;
     }
 
-    pub fn vkCmdPipelineBarrier(cmd: types.CommandBuffer, src: types.PipelineStageFlags, dst: types.PipelineStageFlags, _: types.DependencyFlags, memory_count: u32, memory: ?[*]const types.MemoryBarrier, buffer_count: u32, buffers: ?[*]const types.BufferMemoryBarrier, _: u32, _: ?[*]const types.ImageMemoryBarrier) callconv(.c) void {
-        var result = Barrier{ .src_stage = src, .dst_stage = dst };
+    pub fn vkCmdPipelineBarrier(cmd: types.CommandBuffer, src: types.PipelineStageFlags, dst: types.PipelineStageFlags, _: types.DependencyFlags, memory_count: u32, memory: ?[*]const types.MemoryBarrier, buffer_count: u32, buffers: ?[*]const types.BufferMemoryBarrier, image_count: u32, images: ?[*]const types.ImageMemoryBarrier) callconv(.c) void {
+        var result = Barrier{ .src_stage = src, .dst_stage = dst, .count = memory_count + buffer_count + image_count };
         if (memory_count > 0) {
             result.src_access = memory.?[0].src_access_mask;
             result.dst_access = memory.?[0].dst_access_mask;
@@ -312,6 +355,12 @@ const functions = struct {
             result.buffer = buffers.?[0].buffer;
             result.src_family = buffers.?[0].src_queue_family_index;
             result.dst_family = buffers.?[0].dst_queue_family_index;
+        } else if (image_count > 0) {
+            result.src_access = images.?[0].src_access_mask;
+            result.dst_access = images.?[0].dst_access_mask;
+            result.image = images.?[0].image;
+            result.src_family = images.?[0].src_queue_family_index;
+            result.dst_family = images.?[0].dst_queue_family_index;
         }
         log(cmd, .{ .barrier = result });
     }
