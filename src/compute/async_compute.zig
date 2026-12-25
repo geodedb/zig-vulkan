@@ -22,7 +22,7 @@
 //! try coordinator.beginFrame();
 //! try coordinator.scheduleTransfer(&staging, &gpu, .upload);
 //! try coordinator.scheduleCompute(.{
-//!     .pipeline = pipeline.handle,
+//!     .pipeline = pipeline.pipeline,
 //!     .layout = pipeline.layout,
 //!     .descriptor_sets = &.{set},
 //!     .workgroups = .{ 16, 1, 1 },
@@ -70,7 +70,8 @@ pub const Marker = struct {
     values: [2]u64,
 };
 
-const Lane = enum { compute, transfer };
+/// One of the queues that the coordinator uses
+pub const Lane = enum { compute, transfer };
 
 /// What the coordinator knows about a buffer
 const Tracked = struct {
@@ -108,9 +109,13 @@ pub const FrameSync = struct {
 
 /// Async compute coordinator
 ///
-/// Buffers must have exclusive sharing, as `Buffer` creates them. Work on them
-/// outside the coordinator needs its own synchronization, and a buffer that the
-/// transfer queue used last belongs to that queue's family; see `reclaim`.
+/// Buffers must have exclusive sharing, as `Buffer` creates them. Such a buffer
+/// belongs to one queue family at a time, and the coordinator hands it over. It
+/// takes a buffer that it does not know for one of the queue that uses it first
+/// in the coordinator. If another queue wrote the buffer before, outside the
+/// coordinator, the contents are undefined then: call `declareOwner` first.
+/// To use a buffer outside the coordinator later, see `reclaim`. Work outside
+/// it needs its own synchronization.
 ///
 /// After any error but InvalidArgument and NotReady, only `deinit` is allowed.
 pub const AsyncCoordinator = struct {
@@ -250,6 +255,23 @@ pub const AsyncCoordinator = struct {
         return self.prepare(.compute, uses.items);
     }
 
+    /// Say which queue used the buffer last, outside the coordinator. Its first
+    /// use here then follows everything that was submitted to that queue before,
+    /// and the buffer changes hands if it needs to.
+    ///
+    /// Returns InvalidArgument if the coordinator knows the buffer already (see
+    /// `forget`), or does not use the transfer queue.
+    pub fn declareOwner(self: *Self, buffer: *const Buffer, owner: Lane) err.Error!void {
+        if (owner == .transfer and self.transfer_pool == null) return err.Error.InvalidArgument;
+        const known = self.tracked.getOrPut(self.allocator, buffer.handle) catch return err.Error.OutOfHostMemory;
+        if (known.found_existing) return err.Error.InvalidArgument;
+        // Unknown work counts as a write of any kind.
+        known.value_ptr.* = .{ .owner = owner, .state = .{ .write = .{
+            .stage = .{ .all_commands = true },
+            .access = .{ .memory_write = true },
+        } } };
+    }
+
     /// Give a buffer back to the compute queue, for use outside the
     /// coordinator once the frame has completed.
     pub fn reclaim(self: *Self, buffer: *const Buffer) err.Error!void {
@@ -287,6 +309,21 @@ pub const AsyncCoordinator = struct {
         if (self.timelines != null) try self.closeSegment(null);
         const values = if (self.timelines) |t| [2]u64{ t[0].current_value, t[1].current_value } else .{ 0, 0 };
         return .{ .frame = self.serial, .values = values };
+    }
+
+    /// Mark the compute commands recorded so far, without submitting them. Call
+    /// it only while a frame is open.
+    pub fn recordingMarker(self: *const Self) Marker {
+        return .{ .frame = self.serial, .values = .{ self.pendingValue(.compute), 0 } };
+    }
+
+    /// Whether everything before the marker has been submitted
+    pub fn isSubmitted(self: *const Self, marker: Marker) bool {
+        if (self.timelines) |timelines| {
+            for (timelines, marker.values) |timeline, value| if (timeline.current_value < value) return false;
+            return true;
+        }
+        return !(self.recording and marker.frame == self.serial);
     }
 
     /// Wait until the device has passed the marker. Returns false on timeout,
@@ -385,10 +422,11 @@ pub const AsyncCoordinator = struct {
                 dependency = dependency.merge(step.dependency);
             } else {
                 segment.wait_value = @max(segment.wait_value, buffer.last_value);
-                // After all commands, so that it follows the semaphore.
+                // After all commands, so that it follows the semaphore. Before
+                // all, as later reads in other stages get no barrier.
                 self.recordOwnership(segment.cmd, entry.buffer, buffer.owner, lane, .{
                     .src = .{ .stage = .{ .all_commands = true }, .access = .{} },
-                    .dst = entry.use,
+                    .dst = .{ .stage = .{ .all_commands = true }, .access = .{ .memory_read = true, .memory_write = true } },
                 });
                 buffer.* = .{ .owner = lane, .state = (access_state.AccessState{}).next(entry.use).state };
             }

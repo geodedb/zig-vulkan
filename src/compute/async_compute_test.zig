@@ -45,13 +45,21 @@ test "ENG-8270 the transfer and compute queues hand buffers over" {
         try testing.expectEqual(submits[0].signal_value, submits[1].wait_value);
         try testing.expectEqual(submits[1].signal_value, submits[2].wait_value);
         try testing.expectEqual(2, submits[2].signal_value.?);
+        // Each queue has a timeline, and waits for the other's in every stage.
+        try testing.expect(submits[0].signal.? != submits[1].signal.?);
+        try testing.expectEqual(submits[0].signal, submits[2].signal);
+        try testing.expectEqual(submits[0].signal, submits[1].wait);
+        try testing.expectEqual(submits[1].signal, submits[2].wait);
+        for (submits[1..]) |submit| try testing.expect(submit.wait_stage.all_commands);
 
         const release = fake.barrier(0).?;
         const acquire = fake.barrier(1).?;
         try testing.expectEqual(types.AccessFlags{ .transfer_write = true }, release.src_access);
         try testing.expectEqual(types.AccessFlags{}, release.dst_access);
-        try testing.expect(acquire.dst_access.shader_write);
         try testing.expect(acquire.src_stage.all_commands);
+        // Whatever uses the buffer next on this queue follows the acquire.
+        try testing.expect(acquire.dst_stage.all_commands);
+        try testing.expect(acquire.dst_access.memory_read and acquire.dst_access.memory_write);
         for ([_]fake.Barrier{ release, acquire }) |half| {
             try testing.expectEqual(gpu.handle, half.buffer.?);
             try testing.expectEqual(fake.transfer_family, half.src_family);
@@ -88,6 +96,82 @@ test "ENG-8270 work without shared buffers does not wait for the other queue" {
     try testing.expectEqual(4, fake.submits().len);
     try testing.expectEqual(2, fake.submits()[3].wait_value.?);
     coordinator.forget(&next_input);
+}
+
+test "ENG-8270 reads in several stages follow a buffer's acquire" {
+    var ctx = fake.asyncContext(testing.allocator);
+    const staging = buffer(0xa000);
+    const gpu = buffer(0xb000);
+    var coordinator = try AsyncCoordinator.init(&ctx, testing.allocator, .{});
+    defer coordinator.deinit();
+    try coordinator.beginFrame();
+    try coordinator.scheduleTransfer(&staging, &gpu, .upload);
+    try coordinator.scheduleCompute(.{ .pipeline = pipeline, .reads = &.{.read(gpu.handle)} });
+    try testing.expectEqual(2, fake.count(.barrier));
+    _ = try coordinator.beginCompute(&.{&.{.{
+        .resource = .{ .buffer = gpu.handle },
+        .stage = .{ .draw_indirect = true },
+        .access = .{ .indirect_command_read = true },
+    }}});
+
+    // No barrier of its own, so the acquire has to cover it.
+    try testing.expectEqual(2, fake.count(.barrier));
+    const acquire = fake.barrier(1).?;
+    try testing.expectEqual(gpu.handle, acquire.buffer.?);
+    try testing.expect(acquire.dst_stage.all_commands and acquire.dst_access.memory_read);
+
+    // A write waits for both readers.
+    _ = try coordinator.beginCompute(&.{&.{.write(gpu.handle)}});
+    const write = fake.barrier(2).?;
+    try testing.expect(write.src_stage.compute_shader and write.src_stage.draw_indirect);
+    try coordinator.endFrame();
+}
+
+test "ENG-8270 a declared owner hands its buffer over" {
+    var ctx = fake.asyncContext(testing.allocator);
+    const filled = buffer(0xa000);
+    const readback = buffer(0xb000);
+    var coordinator = try AsyncCoordinator.init(&ctx, testing.allocator, .{});
+    defer coordinator.deinit();
+    // The compute queue filled it outside the coordinator.
+    try coordinator.declareOwner(&filled, .compute);
+    try testing.expectError(err.Error.InvalidArgument, coordinator.declareOwner(&filled, .transfer));
+    try coordinator.beginFrame();
+    try coordinator.scheduleTransfer(&filled, &readback, .download);
+    try coordinator.endFrame();
+
+    const release = fake.barrier(0).?;
+    const acquire = fake.barrier(1).?;
+    try testing.expect(release.src_stage.all_commands and release.src_access.memory_write);
+    for ([_]fake.Barrier{ release, acquire }) |half| {
+        try testing.expectEqual(filled.handle, half.buffer.?);
+        try testing.expectEqual(fake.compute_family, half.src_family);
+        try testing.expectEqual(fake.transfer_family, half.dst_family);
+    }
+    const submits = fake.submits();
+    try testing.expectEqual(2, submits.len);
+    try testing.expectEqual(fake.compute_queue, submits[0].queue);
+    try testing.expectEqual(submits[0].signal, submits[1].wait);
+    try testing.expectEqual(submits[0].signal_value, submits[1].wait_value);
+
+    // Nothing is known any more, so that it can be declared again.
+    coordinator.forget(&filled);
+    try coordinator.declareOwner(&filled, .transfer);
+}
+
+test "ENG-8270 a declared owner's own work comes first" {
+    var ctx = fake.context(testing.allocator);
+    const filled = buffer(0xa000);
+    var coordinator = try AsyncCoordinator.init(&ctx, testing.allocator, .{});
+    defer coordinator.deinit();
+    try testing.expectError(err.Error.InvalidArgument, coordinator.declareOwner(&filled, .transfer));
+    try coordinator.declareOwner(&filled, .compute);
+    try coordinator.beginFrame();
+    try coordinator.scheduleCompute(.{ .pipeline = pipeline, .reads = &.{.read(filled.handle)} });
+    const first = fake.barrier(0).?;
+    try testing.expect(first.src_stage.all_commands and first.src_access.memory_write);
+    try testing.expect(first.dst_access.shader_read);
+    try coordinator.endFrame();
 }
 
 test "ENG-8270 without a transfer queue one fence covers the frame" {

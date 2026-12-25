@@ -51,6 +51,11 @@ pub const Entry = struct { cmd: types.CommandBuffer, command: Command };
 pub const Submit = struct {
     queue: types.Queue,
     cmd: ?types.CommandBuffer,
+    /// The first semaphore that it waits for, and where
+    wait: ?types.Semaphore = null,
+    wait_stage: types.PipelineStageFlags = .{},
+    signal: ?types.Semaphore = null,
+    /// Timeline values of the two
     wait_value: ?u64 = null,
     signal_value: ?u64 = null,
     fence: ?types.Fence = null,
@@ -275,11 +280,20 @@ const functions = struct {
         if (submit_count > 0) {
             const info = infos[0];
             submit.cmd = info.p_command_buffers[0];
+            const waits = info.wait_semaphore_count > 0;
+            const signals = info.signal_semaphore_count > 0;
+            if (waits) {
+                submit.wait = info.p_wait_semaphores.?[0];
+                submit.wait_stage = info.p_wait_dst_stage_mask.?[0];
+            }
+            if (signals) submit.signal = info.p_signal_semaphores.?[0];
             if (info.p_next) |next| {
                 const values: *const types.TimelineSemaphoreSubmitInfo = @ptrCast(@alignCast(next));
-                if (info.wait_semaphore_count > 0) submit.wait_value = values.p_wait_semaphore_values.?[0];
-                submit.signal_value = values.p_signal_semaphore_values.?[0];
-                timeline(info.p_signal_semaphores.?[0]).* = submit.signal_value.?;
+                if (waits) submit.wait_value = values.p_wait_semaphore_values.?[0];
+                if (signals) {
+                    submit.signal_value = values.p_signal_semaphore_values.?[0];
+                    timeline(submit.signal.?).* = submit.signal_value.?;
+                }
             }
         }
         state.submits[state.submit_count] = submit;
