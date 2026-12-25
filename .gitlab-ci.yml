@@ -90,6 +90,10 @@ stages:
   - export PATH="$PWD/zig-${ZIG_VERSION}:$PATH"
   - zig version
 
+# A software Vulkan device, so that the device tests do not skip
+.install-vulkan: &install-vulkan
+  - apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
+
 # Override zig-format component to use the project's ZIG_VERSION.
 # The v1.2.1 component defaults to 0.14.0 and does not accept a version input.
 zig-format:
@@ -128,14 +132,18 @@ test-serial:
   needs:
     - build
 
-# Integration tests
+# Integration tests, also with the validation layer
 test-integration:
   stage: test
   image: debian:bookworm-slim
+  variables:
+    VULKAN_TEST_MIN_DEVICES: "1"
   before_script:
     - *install-zig
+    - *install-vulkan
   script:
     - zig build test-integration --summary all
+    - scripts/test-validated.sh
   needs:
     - build
 
@@ -164,8 +172,11 @@ test-release-fast:
 test-integration-release-safe:
   stage: test
   image: debian:bookworm-slim
+  variables:
+    VULKAN_TEST_MIN_DEVICES: "1"
   before_script:
     - *install-zig
+    - *install-vulkan
   script:
     - zig build test-integration -Doptimize=ReleaseSafe --summary all
   needs:
@@ -174,8 +185,11 @@ test-integration-release-safe:
 test-integration-release-fast:
   stage: test
   image: debian:bookworm-slim
+  variables:
+    VULKAN_TEST_MIN_DEVICES: "1"
   before_script:
     - *install-zig
+    - *install-vulkan
   script:
     - zig build test-integration -Doptimize=ReleaseFast --summary all
   needs:
