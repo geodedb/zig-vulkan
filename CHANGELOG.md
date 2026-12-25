@@ -24,7 +24,7 @@ The changed signatures belong to functions that did not compile when used, excep
 - `BatchRecorder.fillBuffer`, `copyBuffer` and `updateBuffer`, `UpdateTemplate.update` and `PushDescriptorUpdater.push` return errors (ENG-8270).
 - `AsyncCoordinator` records whole frames: `scheduleCompute` takes a `DispatchConfig` whose `reads` and `writes` name the buffers, no longer three workgroup counts. Frames of compute work alone could be used before and have to be adapted. `SyncManager.init` takes the coordinator (ENG-8270).
 - `retry` returns an error of this package at once if trying again cannot help. It repeated all but five of them before: an operation that failed with `InitializationFailed` ran four times by default, and now runs once (ENG-8270).
-- `GpuEvent`, `GpuEventBatch` and `SyncManager` moved from `compute.async_compute` to `compute.sync_events`, and `HotReloadablePipeline` from `compute.pipeline` to `compute.hot_pipeline`. The names directly in `vulkan` and `compute` stay (ENG-8270).
+- `GpuEvent`, `GpuEventBatch` and `SyncManager` moved from `compute.async_compute` to `compute.sync_events`, and `HotReloadablePipeline` and `HotReloadConfig` from `compute.pipeline` to `compute.hot_pipeline`. The names directly in `vulkan` and `compute` stay (ENG-8270).
 - `DebugUtils.init` takes only the context (ENG-8270).
 - `ComputeGraph` runs tasks that share a resource in the order in which they were added. A read before a write is no longer a cycle (ENG-8270).
 - `.storage` buffers can hold the arguments of an indirect dispatch (ENG-8270).
@@ -40,6 +40,7 @@ The first group could be used, but did nothing useful. The others did not compil
 - `ComputeProfiler`: `PerformanceCounterType`, `PerformanceCounterValue` and the option `estimate_bandwidth` (ENG-8270).
 - `recovery.wrapWithRecovery`. Use `withDeviceRecovery` (ENG-8270).
 - `HotReloadablePipeline.pending_pipeline`, `ResourceAccess.layout` (ENG-8270).
+- Flag fields that stood for wrong bits: `ShaderStageFlags.all` and `ShaderStageFlags.all_graphics`, which are constants now (`ShaderStageFlags.all` instead of `.{ .all = true }`), `VideoCodecOperationFlagsKHR.none` (use `.{}`) and `VideoCodingControlFlagsKHR.encode_rate_control_layer`. Code that sets them no longer compiles (ENG-8270).
 - `VkPhysicalDeviceDescriptorIndexingFeatures.descriptor_binding_update_after_bind_pool`, which Vulkan does not have (ENG-8270).
 
 ### Fixed
