@@ -182,62 +182,34 @@ pub const DescriptorSetLayout = struct {
         return initWithFlags(ctx, bindings, push_descriptor_bit);
     }
 
-    fn initWithFlags(ctx: *Context, bindings: []const DescriptorBinding, flags: u32) err.Error!Self {
-        // Validate against device limits in debug builds
-        if (builtin.mode == .Debug) {
-            const limits = ctx.device_properties.limits;
-            var storage_buffer_count: u32 = 0;
-            var uniform_buffer_count: u32 = 0;
-            var sampled_image_count: u32 = 0;
-            var storage_image_count: u32 = 0;
-
-            for (bindings) |b| {
-                switch (b.descriptor_type) {
-                    .storage_buffer, .storage_buffer_dynamic => {
-                        storage_buffer_count += b.count;
-                    },
-                    .uniform_buffer, .uniform_buffer_dynamic => {
-                        uniform_buffer_count += b.count;
-                    },
-                    .sampled_image, .combined_image_sampler => {
-                        sampled_image_count += b.count;
-                    },
-                    .storage_image => {
-                        storage_image_count += b.count;
-                    },
-                    else => {},
-                }
-            }
-
-            if (storage_buffer_count > limits.max_per_stage_descriptor_storage_buffers) {
-                std.log.err("[Vulkan] DescriptorSetLayout exceeds device limits: {d} storage buffers > max {d}", .{
-                    storage_buffer_count,
-                    limits.max_per_stage_descriptor_storage_buffers,
-                });
-                return err.Error.InvalidArgument;
-            }
-            if (uniform_buffer_count > limits.max_per_stage_descriptor_uniform_buffers) {
-                std.log.err("[Vulkan] DescriptorSetLayout exceeds device limits: {d} uniform buffers > max {d}", .{
-                    uniform_buffer_count,
-                    limits.max_per_stage_descriptor_uniform_buffers,
-                });
-                return err.Error.InvalidArgument;
-            }
-            if (sampled_image_count > limits.max_per_stage_descriptor_sampled_images) {
-                std.log.err("[Vulkan] DescriptorSetLayout exceeds device limits: {d} sampled images > max {d}", .{
-                    sampled_image_count,
-                    limits.max_per_stage_descriptor_sampled_images,
-                });
-                return err.Error.InvalidArgument;
-            }
-            if (storage_image_count > limits.max_per_stage_descriptor_storage_images) {
-                std.log.err("[Vulkan] DescriptorSetLayout exceeds device limits: {d} storage images > max {d}", .{
-                    storage_image_count,
-                    limits.max_per_stage_descriptor_storage_images,
-                });
-                return err.Error.InvalidArgument;
-            }
+    /// Refuse more descriptors of a kind than one stage may have.
+    fn checkLimits(bindings: []const DescriptorBinding, limits: types.PhysicalDeviceLimits) err.Error!void {
+        var storage_buffers: u32 = 0;
+        var uniform_buffers: u32 = 0;
+        var sampled_images: u32 = 0;
+        var storage_images: u32 = 0;
+        for (bindings) |binding| switch (binding.descriptor_type) {
+            .storage_buffer, .storage_buffer_dynamic => storage_buffers += binding.count,
+            .uniform_buffer, .uniform_buffer_dynamic => uniform_buffers += binding.count,
+            .sampled_image, .combined_image_sampler => sampled_images += binding.count,
+            .storage_image => storage_images += binding.count,
+            else => {},
+        };
+        for ([_]struct { []const u8, u32, u32 }{
+            .{ "storage buffers", storage_buffers, limits.max_per_stage_descriptor_storage_buffers },
+            .{ "uniform buffers", uniform_buffers, limits.max_per_stage_descriptor_uniform_buffers },
+            .{ "sampled images", sampled_images, limits.max_per_stage_descriptor_sampled_images },
+            .{ "storage images", storage_images, limits.max_per_stage_descriptor_storage_images },
+        }) |check| {
+            const name, const count, const max = check;
+            if (count <= max) continue;
+            std.log.err("[Vulkan] DescriptorSetLayout exceeds device limits: {d} {s} > max {d}", .{ count, name, max });
+            return err.Error.InvalidArgument;
         }
+    }
+
+    fn initWithFlags(ctx: *Context, bindings: []const DescriptorBinding, flags: u32) err.Error!Self {
+        if (builtin.mode == .Debug) try checkLimits(bindings, ctx.device_properties.limits);
 
         var vk_bindings = std.ArrayListUnmanaged(types.DescriptorSetLayoutBinding).empty;
         defer vk_bindings.deinit(ctx.allocator);
@@ -466,10 +438,7 @@ pub const PipelineCache = struct {
         const data = try self.getData(allocator);
         defer allocator.free(data);
 
-        const file = std.Io.Dir.cwd().createFile(getIo(), path, .{}) catch return err.Error.Unknown;
-        defer file.close(getIo());
-
-        file.writeStreamingAll(getIo(), data) catch return err.Error.Unknown;
+        replaceFile(path, data) catch return err.Error.Unknown;
     }
 
     /// Merge another cache into this one
@@ -702,14 +671,7 @@ pub const PersistentPipelineCache = struct {
             }
         }
 
-        const file = std.Io.Dir.cwd().createFile(getIo(), self.config.cache_path, .{}) catch {
-            return err.Error.Unknown;
-        };
-        defer file.close(getIo());
-
-        file.writeStreamingAll(getIo(), data) catch {
-            return err.Error.Unknown;
-        };
+        replaceFile(self.config.cache_path, data) catch return err.Error.Unknown;
     }
 
     /// Get cache statistics
@@ -733,6 +695,17 @@ pub const PersistentPipelineCache = struct {
         self.inner.deinit();
     }
 };
+
+/// Give the file these contents as a whole. After a crash it has the old or the
+/// new ones; a cut-off cache could pass the check of its header.
+fn replaceFile(path: []const u8, data: []const u8) !void {
+    const io = getIo();
+    var file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, data);
+    try file.file.sync(io);
+    try file.replace(io);
+}
 
 /// Compute pipeline
 pub const ComputePipeline = struct {
@@ -760,27 +733,7 @@ pub const ComputePipeline = struct {
         defer __obs_span.end(null);
         errdefer observability.endVulkanSpan(__obs_span, false);
 
-        // Create pipeline layout
-        var push_range: types.PushConstantRange = undefined;
-        const push_range_ptr: ?[*]const types.PushConstantRange = if (push_constant_range) |pcr| blk: {
-            push_range = .{
-                .stage_flags = .{ .compute = true },
-                .offset = pcr.offset,
-                .size = pcr.size,
-            };
-            break :blk @ptrCast(&push_range);
-        } else null;
-
-        const layout_info = types.PipelineLayoutCreateInfo{
-            .set_layout_count = 1,
-            .p_set_layouts = @ptrCast(&descriptor_layout.handle),
-            .push_constant_range_count = if (push_constant_range != null) 1 else 0,
-            .p_push_constant_ranges = push_range_ptr,
-        };
-
-        var layout: types.PipelineLayout = undefined;
-        var result = ctx.device_dispatch.vkCreatePipelineLayout.?(ctx.device, &layout_info, null, &layout);
-        if (result != .success) return err.fromVkResult(result);
+        const layout = try createLayout(ctx, descriptor_layout, push_constant_range);
         errdefer ctx.device_dispatch.vkDestroyPipelineLayout.?(ctx.device, layout, null);
 
         // Create pipeline
@@ -790,21 +743,7 @@ pub const ComputePipeline = struct {
             .p_name = entry_point,
         };
 
-        const pipeline_info = types.ComputePipelineCreateInfo{
-            .stage = stage_info,
-            .layout = layout,
-        };
-
-        var pipeline: types.Pipeline = undefined;
-        result = ctx.device_dispatch.vkCreateComputePipelines.?(
-            ctx.device,
-            null,
-            1,
-            @ptrCast(&pipeline_info),
-            null,
-            @ptrCast(&pipeline),
-        );
-        if (result != .success) return err.fromVkResult(result);
+        const pipeline = try create(ctx, stage_info, layout, null);
 
         observability.endVulkanSpan(__obs_span, true);
         return Self{
@@ -827,27 +766,7 @@ pub const ComputePipeline = struct {
         push_constant_range: ?PushConstantRange,
         cache: PipelineCache,
     ) err.Error!Self {
-        // Create pipeline layout
-        var push_range: types.PushConstantRange = undefined;
-        const push_range_ptr: ?[*]const types.PushConstantRange = if (push_constant_range) |pcr| blk: {
-            push_range = .{
-                .stage_flags = .{ .compute = true },
-                .offset = pcr.offset,
-                .size = pcr.size,
-            };
-            break :blk @ptrCast(&push_range);
-        } else null;
-
-        const layout_info = types.PipelineLayoutCreateInfo{
-            .set_layout_count = 1,
-            .p_set_layouts = @ptrCast(&descriptor_layout.handle),
-            .push_constant_range_count = if (push_constant_range != null) 1 else 0,
-            .p_push_constant_ranges = push_range_ptr,
-        };
-
-        var layout: types.PipelineLayout = undefined;
-        var result = ctx.device_dispatch.vkCreatePipelineLayout.?(ctx.device, &layout_info, null, &layout);
-        if (result != .success) return err.fromVkResult(result);
+        const layout = try createLayout(ctx, descriptor_layout, push_constant_range);
         errdefer ctx.device_dispatch.vkDestroyPipelineLayout.?(ctx.device, layout, null);
 
         // Create pipeline with cache
@@ -857,21 +776,7 @@ pub const ComputePipeline = struct {
             .p_name = entry_point,
         };
 
-        const pipeline_info = types.ComputePipelineCreateInfo{
-            .stage = stage_info,
-            .layout = layout,
-        };
-
-        var pipeline: types.Pipeline = undefined;
-        result = ctx.device_dispatch.vkCreateComputePipelines.?(
-            ctx.device,
-            cache.handle, // Use pipeline cache
-            1,
-            @ptrCast(&pipeline_info),
-            null,
-            @ptrCast(&pipeline),
-        );
-        if (result != .success) return err.fromVkResult(result);
+        const pipeline = try create(ctx, stage_info, layout, cache.handle);
 
         return Self{
             .pipeline = pipeline,
@@ -924,27 +829,7 @@ pub const ComputePipeline = struct {
         push_constant_range: ?PushConstantRange,
         specialization: SpecializationConfig,
     ) err.Error!Self {
-        // Create pipeline layout
-        var push_range: types.PushConstantRange = undefined;
-        const push_range_ptr: ?[*]const types.PushConstantRange = if (push_constant_range) |pcr| blk: {
-            push_range = .{
-                .stage_flags = .{ .compute = true },
-                .offset = pcr.offset,
-                .size = pcr.size,
-            };
-            break :blk @ptrCast(&push_range);
-        } else null;
-
-        const layout_info = types.PipelineLayoutCreateInfo{
-            .set_layout_count = 1,
-            .p_set_layouts = @ptrCast(&descriptor_layout.handle),
-            .push_constant_range_count = if (push_constant_range != null) 1 else 0,
-            .p_push_constant_ranges = push_range_ptr,
-        };
-
-        var layout: types.PipelineLayout = undefined;
-        var result = ctx.device_dispatch.vkCreatePipelineLayout.?(ctx.device, &layout_info, null, &layout);
-        if (result != .success) return err.fromVkResult(result);
+        const layout = try createLayout(ctx, descriptor_layout, push_constant_range);
         errdefer ctx.device_dispatch.vkDestroyPipelineLayout.?(ctx.device, layout, null);
 
         const spec_entries = ctx.allocator.alloc(types.SpecializationMapEntry, specialization.entries.len) catch {
@@ -972,21 +857,7 @@ pub const ComputePipeline = struct {
             .p_specialization_info = &spec_info,
         };
 
-        const pipeline_info = types.ComputePipelineCreateInfo{
-            .stage = stage_info,
-            .layout = layout,
-        };
-
-        var pipeline: types.Pipeline = undefined;
-        result = ctx.device_dispatch.vkCreateComputePipelines.?(
-            ctx.device,
-            null,
-            1,
-            @ptrCast(&pipeline_info),
-            null,
-            @ptrCast(&pipeline),
-        );
-        if (result != .success) return err.fromVkResult(result);
+        const pipeline = try create(ctx, stage_info, layout, null);
 
         return Self{
             .pipeline = pipeline,
@@ -994,6 +865,37 @@ pub const ComputePipeline = struct {
             .device = ctx.device,
             .device_dispatch = ctx.device_dispatch,
         };
+    }
+
+    fn createLayout(ctx: *Context, sets: DescriptorSetLayout, push_constant_range: ?PushConstantRange) err.Error!types.PipelineLayout {
+        const push_range: ?types.PushConstantRange = if (push_constant_range) |range| .{
+            .stage_flags = .{ .compute = true },
+            .offset = range.offset,
+            .size = range.size,
+        } else null;
+        const layout_info = types.PipelineLayoutCreateInfo{
+            .set_layout_count = 1,
+            .p_set_layouts = @ptrCast(&sets.handle),
+            .push_constant_range_count = @intFromBool(push_range != null),
+            .p_push_constant_ranges = if (push_range) |*range| @ptrCast(range) else null,
+        };
+        var layout: types.PipelineLayout = undefined;
+        const result = ctx.device_dispatch.vkCreatePipelineLayout.?(ctx.device, &layout_info, null, &layout);
+        if (result != .success) return err.fromVkResult(result);
+        return layout;
+    }
+
+    fn create(
+        ctx: *Context,
+        stage: types.PipelineShaderStageCreateInfo,
+        layout: types.PipelineLayout,
+        cache: ?types.PipelineCache,
+    ) err.Error!types.Pipeline {
+        const info = types.ComputePipelineCreateInfo{ .stage = stage, .layout = layout };
+        var pipeline: types.Pipeline = undefined;
+        const result = ctx.device_dispatch.vkCreateComputePipelines.?(ctx.device, cache, 1, @ptrCast(&info), null, @ptrCast(&pipeline));
+        if (result != .success) return err.fromVkResult(result);
+        return pipeline;
     }
 
     /// Bind the pipeline to a command buffer

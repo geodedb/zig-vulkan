@@ -298,6 +298,11 @@ pub const Context = struct {
     };
 
     /// Probe the system for Vulkan availability without creating a context
+    ///
+    /// Each call loads the drivers and unloads them again unless the process has
+    /// a context. The driver of NVIDIA cannot be loaded again after about 18
+    /// times, and its devices are then missing without an error. Keep a context
+    /// open to call this often.
     pub fn probe(allocator: std.mem.Allocator) ProbeResult {
         var result = ProbeResult{};
 

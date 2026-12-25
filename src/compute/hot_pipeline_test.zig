@@ -142,3 +142,34 @@ test "ENG-8270 pipeline cache data has the size that the driver wrote" {
     }
     try testing.expectError(err.Error.InvalidArgument, cache.merge(cache));
 }
+
+test "ENG-8270 saving a pipeline cache replaces the file as a whole" {
+    const io = testing.io;
+    var ctx = fake.context(testing.allocator);
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/cache", .{tmp.sub_path});
+    defer testing.allocator.free(path);
+    var persistent = try pipeline.PersistentPipelineCache.init(&ctx, .{ .cache_path = path, .auto_save = false });
+    defer persistent.deinit();
+
+    for ([_]bool{ false, true }) |use_persistent| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "cache", .data = "old" });
+        // Whoever has the old file open keeps it: nothing was written into it.
+        const old = try tmp.dir.openFile(io, "cache", .{});
+        defer old.close(io);
+        fake.state.cache_sizes = .{ 64, 64 };
+        if (use_persistent) try persistent.save() else try persistent.getInner().saveToFile(testing.allocator, path);
+
+        try testing.expectEqual(3, (try old.stat(io)).size);
+        const saved = try tmp.dir.readFileAlloc(io, "cache", testing.allocator, .unlimited);
+        defer testing.allocator.free(saved);
+        try testing.expectEqualSlices(u8, &@as([64]u8, @splat(0xAA)), saved);
+    }
+
+    // No temporary files stay behind.
+    var files: usize = 0;
+    var entries = tmp.dir.iterate();
+    while (try entries.next(io)) |_| files += 1;
+    try testing.expectEqual(1, files);
+}
