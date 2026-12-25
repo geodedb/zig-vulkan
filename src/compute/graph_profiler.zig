@@ -42,9 +42,10 @@ pub const GpuProfiler = struct {
     queries: command.TimestampQuery,
     /// Owned names of the tasks so far
     task_names: std.ArrayListUnmanaged([]const u8) = .empty,
-    active: bool = false,
-    /// Whether the session has all of its timestamps
-    complete: bool = false,
+    session: Session = .none,
+
+    /// How far the last session has come
+    const Session = enum { none, recording, recorded, submitted };
 
     /// Create a GPU profiler for up to 127 tasks
     pub fn init(ctx: *Context, allocator: std.mem.Allocator) err.Error!Self {
@@ -80,18 +81,20 @@ pub const GpuProfiler = struct {
         return (self.queries.query_count - 2) / 2;
     }
 
-    /// Begin profiling session - reset queries
+    /// Begin profiling session - reset queries. `ComputeGraph.submit` and
+    /// `submitAsync` do this and all that follows. To record a session yourself,
+    /// call `begin` and `end` around the tasks, submit the command buffer, and
+    /// then call `markSubmitted`.
     pub fn begin(self: *Self, cmd: types.CommandBuffer) void {
         self.clearNames();
-        self.active = true;
-        self.complete = false;
+        self.session = .recording;
         self.queries.reset(cmd, 0, self.queries.query_count);
         self.queries.writeTimestamp(cmd, .{ .top_of_pipe = true }, 0);
     }
 
     /// Record start of a task. End it before the next one begins.
     pub fn beginTask(self: *Self, cmd: types.CommandBuffer, name: []const u8) err.Error!void {
-        if (!self.active) return;
+        if (self.session != .recording) return;
         if (self.task_names.items.len >= self.maxTasks()) return err.Error.TooManyObjects;
         const owned = self.allocator.dupe(u8, name) catch return err.Error.OutOfHostMemory;
         self.task_names.appendAssumeCapacity(owned);
@@ -100,23 +103,27 @@ pub const GpuProfiler = struct {
 
     /// Record end of a task
     pub fn endTask(self: *Self, cmd: types.CommandBuffer) void {
-        if (!self.active) return;
+        if (self.session != .recording) return;
         self.queries.writeTimestamp(cmd, .{ .bottom_of_pipe = true }, self.queryCount() - 1);
     }
 
     /// End profiling session
     pub fn end(self: *Self, cmd: types.CommandBuffer) void {
-        if (!self.active) return;
+        if (self.session != .recording) return;
         self.queries.writeTimestamp(cmd, .{ .bottom_of_pipe = true }, 1);
-        self.active = false;
-        self.complete = true;
+        self.session = .recorded;
     }
 
-    /// Read back the results of the last session. Call this after the device
-    /// has finished the commands, or it waits, forever if they were never
-    /// submitted.
+    /// Say that the commands of the session were submitted successfully. Only
+    /// then are there results to wait for.
+    pub fn markSubmitted(self: *Self) void {
+        if (self.session == .recorded) self.session = .submitted;
+    }
+
+    /// Read back the results of the last session, and wait for the device if it
+    /// has not finished. NotReady if the session was not submitted.
     pub fn readResults(self: *Self) err.Error!ProfileResults {
-        if (!self.complete) return err.Error.NotReady;
+        if (self.session != .submitted) return err.Error.NotReady;
         const ticks = try self.queries.getTicks(self.allocator, 0, self.queryCount());
         defer self.allocator.free(ticks);
         const session = ticks[0];

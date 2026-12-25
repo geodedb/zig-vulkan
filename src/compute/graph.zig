@@ -26,7 +26,8 @@ const access_state = @import("access_state.zig");
 const graph_dot = @import("graph_dot.zig");
 const graph_profiler = @import("graph_profiler.zig");
 const graph_submit = @import("graph_submit.zig");
-const AsyncCoordinator = @import("async_compute.zig").AsyncCoordinator;
+const async_compute = @import("async_compute.zig");
+const AsyncCoordinator = async_compute.AsyncCoordinator;
 
 pub const GpuProfiler = graph_profiler.GpuProfiler;
 pub const ProfileResults = graph_profiler.ProfileResults;
@@ -195,6 +196,8 @@ pub const ComputeGraph = struct {
     profiler: ?GpuProfiler = null,
     /// Optional async coordinator for frame-based execution
     coordinator: ?*AsyncCoordinator = null,
+    /// What the coordinator has to submit before there is a profile
+    profile_marker: ?async_compute.Marker = null,
     /// Submissions that the device may still run
     pending: std.ArrayListUnmanaged(graph_submit.Pending) = .empty,
 
@@ -283,12 +286,25 @@ pub const ComputeGraph = struct {
 
     /// Attach an async coordinator for `submitAsync`
     pub fn attachCoordinator(self: *Self, coord: *AsyncCoordinator) void {
+        self.detachCoordinator();
         self.coordinator = coord;
     }
 
-    /// Detach the async coordinator
+    /// Detach the async coordinator. After `submitAsync` into an open frame, end
+    /// the frame first, or there is no profile of that run.
     pub fn detachCoordinator(self: *Self) void {
+        self.settleProfile();
+        self.profile_marker = null;
         self.coordinator = null;
+    }
+
+    /// Release the profile if the coordinator has submitted its commands. The
+    /// functions that need this call it themselves.
+    pub fn settleProfile(self: *Self) void {
+        const marker = self.profile_marker orelse return;
+        if (!self.coordinator.?.isSubmitted(marker)) return;
+        if (self.profiler) |*profiler| profiler.markSubmitted();
+        self.profile_marker = null;
     }
 
     /// Check if a coordinator is attached
@@ -371,7 +387,7 @@ pub const ComputeGraph = struct {
     }
 
     /// Have the task `to` wait for `from` and see all that it wrote, for what
-    /// their resources do not tell
+    /// their resources do not tell. It gets a barrier against all commands.
     /// Note: Self-dependencies (from == to) are not allowed and will return InvalidTaskId
     /// Duplicate dependencies are silently ignored (idempotent operation)
     pub fn addDependency(self: *Self, from: u32, to: u32) !void {
@@ -466,7 +482,8 @@ pub const ComputeGraph = struct {
             var dependency = access_state.Dependency{};
             for (level.items) |id| {
                 const task = self.tasks.items[id];
-                if (self.hasUnseenDependency(task)) dependency = dependency.merge(full_dependency);
+                // It may be about more than the resources that the tasks share.
+                if (task.explicit_dependencies.items.len > 0) dependency = dependency.merge(full_dependency);
                 for (task.resources, 0..) |usage, i| {
                     if (isListedBefore(task.resources, i)) continue;
                     const state = &self.resources.items[usage.handle.id].state;
@@ -490,14 +507,6 @@ pub const ComputeGraph = struct {
         .src = .{ .stage = .{ .all_commands = true }, .access = .{ .memory_write = true } },
         .dst = .{ .stage = .{ .all_commands = true }, .access = .{ .memory_read = true, .memory_write = true } },
     };
-
-    /// Whether a dependency from `addDependency` has no resource to explain it.
-    fn hasUnseenDependency(self: *const Self, task: TaskNode) bool {
-        for (task.explicit_dependencies.items) |from| {
-            if (!sharesWrittenResource(self.tasks.items[from].resources, task.resources)) return true;
-        }
-        return false;
-    }
 
     /// Record the graph, which compiles it if needed. Work before and after it
     /// needs its own barriers; `submit` adds those itself.
@@ -626,10 +635,12 @@ pub const ComputeGraph = struct {
         return graph_submit.waitPending(self);
     }
 
-    /// Get detailed profiling results from the last execution, which must have
-    /// finished. Free them with `ProfileResults.deinit`. Null if profiling is
-    /// off or nothing has run.
+    /// Get detailed profiling results from the last execution, and wait for it
+    /// if it is still running. Free them with `ProfileResults.deinit`. Null if
+    /// profiling is off or the last run was not submitted, because that failed
+    /// or because the coordinator's frame has not ended.
     pub fn getLastProfileResults(self: *Self) ?ProfileResults {
+        self.settleProfile();
         const profiler = if (self.profiler) |*profiler| profiler else return null;
         return profiler.readResults() catch |e| {
             if (e != err.Error.NotReady) std.log.warn("ComputeGraph: cannot read the profile: {s}", .{@errorName(e)});
@@ -732,13 +743,6 @@ fn combinedUse(usages: []const ResourceUsage, id: u32) access_state.Use {
         if (usage.handle.id == id) result = result.merge(usage.use());
     }
     return result;
-}
-
-fn sharesWrittenResource(first: []const ResourceUsage, second: []const ResourceUsage) bool {
-    for (first) |a| for (second) |b| {
-        if (a.handle.id == b.handle.id and (a.access.isWrite() or b.access.isWrite())) return true;
-    };
-    return false;
 }
 
 test {

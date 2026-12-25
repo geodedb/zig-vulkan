@@ -51,6 +51,7 @@ pub fn submit(graph: *ComputeGraph, options: ComputeGraph.SubmitOptions) !Execut
     }
     // From here on the device may use the command buffer.
     graph.pending.appendAssumeCapacity(pending);
+    if (graph.profiler) |*profiler| profiler.markSubmitted();
     if (options.fence) |fence| {
         // A submission without batches signals once all earlier ones are done.
         const result = graph.ctx.device_dispatch.vkQueueSubmit.?(graph.ctx.compute_queue, 0, &[_]types.SubmitInfo{}, fence);
@@ -86,6 +87,7 @@ fn executionResult(graph: *ComputeGraph, start_time: i96, finished: bool) !Execu
 
 /// Record the whole graph between barriers against everything around it.
 fn recordSession(graph: *ComputeGraph, cmd: types.CommandBuffer) !void {
+    graph.profile_marker = null;
     // Earlier work on this queue, such as the last run of the same graph.
     recordBarrier(graph, cmd, .{ .all_commands = true }, .{ .memory_read = true, .memory_write = true });
     if (graph.profiler) |*profiler| profiler.begin(cmd);
@@ -150,6 +152,7 @@ pub fn submitAsync(graph: *ComputeGraph) !u32 {
     const frame = coordinator.getCurrentFrame();
     const cmd = try coordinator.beginCompute(&.{accesses.items});
     try recordSession(graph, cmd);
+    graph.profile_marker = coordinator.recordingMarker();
     if (!joins_frame) try coordinator.endFrame();
     return frame;
 }
@@ -176,5 +179,6 @@ pub fn submitAsyncAndWait(graph: *ComputeGraph) !ExecutionResult {
     if (coordinator.recording) return err.Error.NotReady;
     _ = try submitAsync(graph);
     try coordinator.waitCurrentFrame();
+    graph.settleProfile();
     return executionResult(graph, start_time, true);
 }

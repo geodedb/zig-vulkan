@@ -112,6 +112,41 @@ test "ENG-8270 an explicit dependency orders tasks without shared resources" {
     try testing.expect(!graph.compiled);
 }
 
+test "ENG-8270 an explicit dependency covers more than the shared resources" {
+    var ctx = fake.context(testing.allocator);
+    var graph = ComputeGraph.init(testing.allocator, &ctx);
+    defer graph.deinit();
+    const shared = try graph.registerResource("shared", null, 16);
+    // The first also writes something that no resource names.
+    const first = try graph.addTask(.{ .name = "first", .resources = &.{.{ .handle = shared, .access = .read }} });
+    const second = try graph.addTask(.{ .name = "second", .resources = &.{.{ .handle = shared, .access = .write }} });
+    try graph.addDependency(first, second);
+    try graph.execute(fake.commandBuffer());
+    try testing.expectEqual(1, fake.count(.barrier));
+    const barrier = fake.barrier(0).?;
+    try testing.expect(barrier.src_stage.all_commands and barrier.src_access.memory_write);
+    try testing.expect(barrier.dst_stage.all_commands);
+    try testing.expect(barrier.dst_access.memory_read and barrier.dst_access.memory_write);
+}
+
+test "ENG-8270 submit orders the graph after earlier work and before the host" {
+    var ctx = fake.context(testing.allocator);
+    var graph = ComputeGraph.init(testing.allocator, &ctx);
+    defer graph.deinit();
+    _ = try graph.addTask(.{ .name = "task" });
+    _ = try graph.submit(.{});
+    try fake.expectCommands(&.{ .begin, .barrier, .dispatch, .barrier, .end });
+    const before = fake.barrier(0).?;
+    const after = fake.barrier(1).?;
+    for ([_]fake.Barrier{ before, after }) |barrier| {
+        try testing.expect(barrier.src_stage.all_commands and barrier.src_access.memory_write);
+    }
+    try testing.expect(before.dst_stage.all_commands);
+    try testing.expect(before.dst_access.memory_read and before.dst_access.memory_write);
+    try testing.expectEqual(types.PipelineStageFlags{ .host = true }, after.dst_stage);
+    try testing.expectEqual(types.AccessFlags{ .host_read = true }, after.dst_access);
+}
+
 test "ENG-8270 the graph copies what it is given and refuses old handles" {
     var ctx = fake.context(testing.allocator);
     var graph = ComputeGraph.init(testing.allocator, &ctx);
@@ -199,6 +234,67 @@ test "ENG-8270 profiles have one entry for each task, however many" {
         try testing.expectError(err.Error.FeatureNotPresent, graph.submit(.{ .enable_profiling = true }));
     }
     try testing.expectEqual(0, fake.state.objects_live);
+}
+
+test "ENG-8270 a profile can be read only after its submission" {
+    var ctx = fake.context(testing.allocator);
+    var graph = ComputeGraph.init(testing.allocator, &ctx);
+    defer graph.deinit();
+    _ = try graph.addTask(.{ .name = "task" });
+    try graph.enableProfiling();
+    // Reading would wait for queries that no device will ever write.
+    fake.state.submit_result = .error_out_of_device_memory;
+    try testing.expectError(err.Error.OutOfDeviceMemory, graph.submit(.{}));
+    try testing.expectEqual(null, graph.getLastProfileResults());
+    fake.state.submit_result = .success;
+    _ = try graph.submit(.{ .wait_for_completion = false });
+    var profile = graph.getLastProfileResults().?;
+    profile.deinit();
+
+    // A session that the caller records and submits
+    const profiler = &graph.profiler.?;
+    profiler.begin(fake.commandBuffer());
+    profiler.markSubmitted();
+    try testing.expectError(err.Error.NotReady, profiler.readResults());
+    profiler.end(fake.commandBuffer());
+    try testing.expectError(err.Error.NotReady, profiler.readResults());
+    profiler.markSubmitted();
+    var manual = try profiler.readResults();
+    manual.deinit();
+}
+
+test "ENG-8270 a profile in a coordinator's frame can be read once that is submitted" {
+    inline for (.{ fake.context, fake.asyncContext }) |makeContext| {
+        var ctx = makeContext(testing.allocator);
+        var graph = ComputeGraph.init(testing.allocator, &ctx);
+        defer graph.deinit();
+        var coordinator = try AsyncCoordinator.init(&ctx, testing.allocator, .{});
+        defer coordinator.deinit();
+        graph.attachCoordinator(&coordinator);
+        _ = try graph.addTask(.{ .name = "task" });
+        try graph.enableProfiling();
+
+        try coordinator.beginFrame();
+        _ = try graph.submitAsync();
+        try testing.expectEqual(null, graph.getLastProfileResults());
+        try coordinator.endFrame();
+        // Also with the coordinator gone.
+        graph.detachCoordinator();
+        var joined = graph.getLastProfileResults().?;
+        joined.deinit();
+
+        graph.attachCoordinator(&coordinator);
+        _ = try graph.submitAsync();
+        var own = graph.getLastProfileResults().?;
+        own.deinit();
+
+        // Detached too early, nobody can tell whether the frame ever ended.
+        try coordinator.beginFrame();
+        _ = try graph.submitAsync();
+        graph.detachCoordinator();
+        try coordinator.endFrame();
+        try testing.expectEqual(null, graph.getLastProfileResults());
+    }
 }
 
 test "ENG-8270 a graph joins the frame of its coordinator" {
