@@ -143,7 +143,9 @@ The library is organized into four main layers:
 - `AsyncCoordinator`: Overlapping compute/transfer, frame by frame
 - `Marker`: A point in the submitted work that the host can wait for
 - `StreamBuffer`: Double-buffer helpers
-- Follows each buffer to place barriers, semaphores and ownership transfers
+- Follows each buffer to place barriers, semaphores and ownership transfers. It
+  takes the first queue that uses a buffer for its owner; `declareOwner` names
+  another one
 
 **`sync_events.zig`**
 

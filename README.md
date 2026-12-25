@@ -237,8 +237,11 @@ zig build test
 # Run integration tests (requires Vulkan)
 zig build test-integration
 
-# The same with the Khronos validation layer, on every device
+# The same with the Khronos validation layer, on every device. Any report fails.
 scripts/test-validated.sh
+
+# Fail if the tests find fewer devices than this
+VULKAN_TEST_MIN_DEVICES=1 zig build test-integration
 
 # Build examples
 zig build examples
@@ -422,7 +425,13 @@ try coordinator.waitAll();
 ```
 
 With `Options.features` `timeline_semaphore` and `dedicated_queues`, transfers
-run on a queue of their own if the device has one.
+run on a queue of their own if the device has one. If you wrote a buffer outside
+the coordinator, say on which queue before its first use there, or its contents
+can be lost:
+
+```zig
+try coordinator.declareOwner(&gpu_buffer, .compute);
+```
 
 ### Memory Pressure Handling
 
