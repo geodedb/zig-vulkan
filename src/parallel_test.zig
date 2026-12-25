@@ -13,7 +13,7 @@ const parallel = @import("parallel.zig");
 const lengths = [_]usize{ 0, 1, 2, 3, 4, 5, 63, 64, 65, 127, 128, 129, 191, 1000 };
 const max_length = 1000;
 
-/// Holds places in the pool until something opens it, or for at most 3 s.
+/// Holds places in the pool until something opens it, or its time is over.
 const Gate = struct {
     var is_open: std.atomic.Value(bool) = .init(true);
     var deadline: i96 = 0;
@@ -22,8 +22,8 @@ const Gate = struct {
         return std.Io.Clock.awake.now(testing.io).nanoseconds;
     }
 
-    fn close() void {
-        deadline = now() + 3 * std.time.ns_per_s;
+    fn closeFor(seconds: i96) void {
+        deadline = now() + seconds * std.time.ns_per_s;
         is_open.store(false, .release);
     }
 
@@ -130,12 +130,72 @@ test "ENG-8274: a full or nearly full pool loses no items" {
         // little after the wait group has let go.
         const pool = parallel.getPool();
         defer parallel.deinitPool();
-        Gate.close();
+        Gate.closeFor(3);
         var held = pool.waitGroup();
         const result = try pool.submitBatch(tasks[free..], .{ .wait_group = &held });
         defer held.wait();
         defer Gate.open();
         try testing.expectEqual(tasks.len - free, result.submitted);
         try operation.check(max_length);
+    };
+}
+
+test "ENG-8274: a pool that was shut down before loses no items" {
+    for (std.enums.values(tp.ShutdownMode)) |mode| {
+        errdefer std.debug.print("mode {t}\n", .{mode});
+        defer parallel.deinitPool();
+        try parallel.getPool().shutdown(mode, null);
+        for (std.enums.values(Operation)) |operation| try operation.check(max_length);
+    }
+}
+
+/// Waits until the pool has taken `submitted` tasks in all, of which `queued`
+/// have not started. The submissions are over then: shutting down in one can
+/// lose a task in thread-pool up to 0.2.12.
+fn waitForTasks(pool: *tp.ThreadPool, submitted: u64, queued: u64) !void {
+    const deadline = Gate.now() + 60 * std.time.ns_per_s;
+    while (true) {
+        const stats = pool.statsSnapshot();
+        if (stats.submitted == submitted and stats.queue_depth_current == queued) return;
+        if (Gate.now() > deadline) return error.TestTimeout;
+        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    }
+}
+
+fn runCheck(operation: Operation, outcome: *anyerror!void) void {
+    outcome.* = operation.check(max_length);
+}
+
+fn checkShutdownDuring(operation: Operation, mode: tp.ShutdownMode) !void {
+    const pool = parallel.getPool();
+    defer parallel.deinitPool();
+    var token: u8 = 0;
+    const workers = pool.statsSnapshot().worker_stats.len;
+    const holds: [256]tp.BatchTask = @splat(.{ .task_fn = &Gate.hold, .ctx = @ptrCast(&token) });
+    if (workers > holds.len) return error.SkipZigTest;
+    Gate.closeFor(120);
+    defer Gate.open();
+    // Each worker holds one, so that the operation's tasks stay in the queue.
+    const held = try pool.submitBatch(holds[0..workers], .{});
+    try testing.expectEqual(workers, held.submitted);
+    try waitForTasks(pool, workers, 0);
+
+    var outcome: anyerror!void = error.NotRun;
+    const thread = try std.Thread.spawn(.{}, runCheck, .{ operation, &outcome });
+    {
+        defer thread.join();
+        errdefer Gate.open();
+        try waitForTasks(pool, workers + 64, 64);
+        // Starts the shutdown and gives up waiting for the held workers.
+        try testing.expectError(error.Timeout, pool.shutdown(mode, 1));
+        Gate.open();
+    }
+    try outcome;
+}
+
+test "ENG-8274: a shutdown during an operation loses no items" {
+    for (std.enums.values(tp.ShutdownMode)) |mode| for (std.enums.values(Operation)) |operation| {
+        errdefer std.debug.print("{t} with a shutdown that is to {t}\n", .{ operation, mode });
+        try checkShutdownDuring(operation, mode);
     };
 }

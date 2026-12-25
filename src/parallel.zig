@@ -13,7 +13,8 @@
 //! using the devnw thread-pool. Each parallel function fans out independent
 //! work items as a flat batch of tasks (up to MAX_CHUNKS chunks) via
 //! submitBatch + WaitGroup, then waits for completion. The caller's thread runs
-//! the chunks that the pool has no place for, which can be all of them.
+//! the chunks that the pool has no place for or that a shutdown of the pool
+//! cancels, which can be all of them.
 //!
 //! The functions passed in run on several threads at once. They must not use
 //! this module themselves: they would wait for the pool on one of its threads.
@@ -29,26 +30,20 @@
 //! const parallel = @import("parallel.zig");
 //!
 //! // Precompile multiple shader variants in parallel
-//! var variants: [8][]const parallel.SpecValue = undefined;
-//! var results: [8]parallel.ShaderCompileResult = undefined;
+//! const variants = [_][]const parallel.SpecValue{
+//!     &.{.{ .constant_id = 0, .value = 1 }},
+//!     &.{.{ .constant_id = 0, .value = 2 }},
+//! };
+//! var compiled: [variants.len]parallel.ShaderCompileResult = undefined;
+//! parallel.parallelShaderPrecompile(allocator, &variants, &compiled, myShaderCompiler);
 //!
-//! parallel.parallelShaderPrecompile(
-//!     allocator,
-//!     &variants,
-//!     &results,
-//!     myShaderCompiler,
-//! );
-//!
-//! // Initialize multiple Vulkan devices in parallel
-//! var device_configs: [4]parallel.DeviceConfig = undefined;
-//! var device_results: [4]parallel.DeviceInitResult = undefined;
-//!
-//! parallel.parallelDeviceInit(
-//!     allocator,
-//!     &device_configs,
-//!     &device_results,
-//!     myDeviceInitializer,
-//! );
+//! // Create the contexts of several devices in parallel
+//! const devices = [_]parallel.DeviceInfo{
+//!     .{ .physical_device = 1, .queue_family = 0, .device_name = "first" },
+//!     .{ .physical_device = 2, .queue_family = 0, .device_name = "second" },
+//! };
+//! var contexts: [devices.len]parallel.ContextCreateResult = undefined;
+//! parallel.parallelContextCreate(allocator, &devices, &contexts, myContextCreator);
 //! ```
 //!
 //! ## Performance Thresholds
@@ -80,6 +75,8 @@ const MAX_CHUNKS: usize = 64;
 var global_pool: ?tp.ThreadPool = null;
 var pool_mutex: std.Io.Mutex = std.Io.Mutex.init;
 
+/// The pool of this module, made on the first call. The pointer is valid until
+/// `deinitPool`.
 pub fn getPool() *tp.ThreadPool {
     pool_mutex.lockUncancelable(getIo());
     defer pool_mutex.unlock(getIo());
@@ -91,6 +88,8 @@ pub fn getPool() *tp.ThreadPool {
     return &global_pool.?;
 }
 
+/// Destroys the pool; the next operation makes a new one. Call it only when no
+/// thread uses a pointer from `getPool` or is in an operation of this module.
 pub fn deinitPool() void {
     pool_mutex.lockUncancelable(getIo());
     defer pool_mutex.unlock(getIo());
@@ -121,18 +120,21 @@ fn forEach(
         items: []const Item,
         results: []Result,
         operation: @TypeOf(operation),
+        done: bool = false,
 
-        fn process(self: @This()) void {
+        fn process(self: *@This()) void {
             for (self.items, self.results) |item, *result| result.* = self.operation.run(item);
+            self.done = true;
         }
 
         fn task(raw: *anyopaque, _: *tp.TaskContext) void {
-            const self: *const @This() = @ptrCast(@alignCast(raw));
+            const self: *@This() = @ptrCast(@alignCast(raw));
             self.process();
         }
     };
     if (items.len < min_parallel) {
-        return (Chunk{ .items = items, .results = results, .operation = operation }).process();
+        var all = Chunk{ .items = items, .results = results, .operation = operation };
+        return all.process();
     }
 
     const count = @min(items.len, MAX_CHUNKS);
@@ -145,13 +147,18 @@ fn forEach(
         task.* = .{ .task_fn = &Chunk.task, .ctx = @ptrCast(chunk) };
     }
 
-    const pool = getPool();
-    var wg = pool.waitGroup();
+    // Not from `pool.waitGroup()`, which needs a pool that is not shut down.
+    var wg: tp.WaitGroup = .{};
     // A full pool takes only the first tasks, without an error. With an error it
     // has taken none.
-    const submitted = if (pool.submitBatch(batch[0..count], .{ .wait_group = &wg })) |result| result.submitted else |_| 0;
-    for (chunks[submitted..count]) |chunk| chunk.process();
+    const submitted = if (getPool().submitBatch(batch[0..count], .{ .wait_group = &wg })) |result| result.submitted else |_| 0;
+    for (chunks[submitted..count]) |*chunk| chunk.process();
     wg.wait();
+    // A shutdown can cancel tasks that the pool has taken. The wait group counts
+    // them as finished, although they never ran.
+    for (chunks[0..submitted]) |*chunk| {
+        if (!chunk.done) chunk.process();
+    }
 }
 
 /// Where chunk `i` of `count` starts. The sizes of the chunks differ by at most
