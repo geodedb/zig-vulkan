@@ -61,6 +61,7 @@ The first group could be used, but did nothing useful. The others did not compil
 - The examples `compute_graph`, `mock_testing` and `shader_compiler` are part of `zig build examples` (ENG-8270).
 - `parallelShaderPrecompile`, `parallelContextCreate`, `parallelCommandRecord` and `parallelBufferCopy` left results unwritten, without an error, when the thread pool was nearly full or was shutting down, and could panic after a shutdown. The calling thread now does the work that the pool does not take or that a shutdown cancels. The chunks have even sizes: of 127 items, the last chunk had 64 (ENG-8274).
 - `zig build test` runs the tests of `parallel`, which it left out (ENG-8274).
+- `ShaderWatcher.poll` skipped the first check, and the first one after `unpause`, while the computer had been running for less than `poll_interval_ns` (ENG-8270). `ShaderWatcher.last_poll_ns` is optional now; null stands for no poll yet.
 
 ## [0.1.24] - 2026-12-22
 

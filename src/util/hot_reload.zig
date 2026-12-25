@@ -116,8 +116,9 @@ pub const ShaderWatcher = struct {
     allocator: std.mem.Allocator,
     /// Poll interval in nanoseconds (default 500ms)
     poll_interval_ns: u64 = 500_000_000,
-    /// Last poll timestamp
-    last_poll_ns: i128 = 0,
+    /// Time of the last poll; null lets the next one run at once. Zero would
+    /// not: the clock may start with the computer, less than an interval ago.
+    last_poll_ns: ?i128 = null,
     /// Total change events detected
     total_changes: u64 = 0,
     /// Whether watching is paused
@@ -187,8 +188,8 @@ pub const ShaderWatcher = struct {
         const now = nanoTimestamp();
 
         // Respect poll interval
-        if (now - self.last_poll_ns < @as(i128, @intCast(self.poll_interval_ns))) {
-            return 0;
+        if (self.last_poll_ns) |last| {
+            if (now - last < self.poll_interval_ns) return 0;
         }
         self.last_poll_ns = now;
 
@@ -228,7 +229,7 @@ pub const ShaderWatcher = struct {
     /// Resume watching (unpause)
     pub fn unpause(self: *Self) void {
         self.paused = false;
-        self.last_poll_ns = 0; // Force immediate poll on next call
+        self.last_poll_ns = null; // Force immediate poll on next call
     }
 
     /// Force reload check (ignores poll interval)

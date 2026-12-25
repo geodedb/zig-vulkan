@@ -141,7 +141,8 @@ test "ENG-8270 a watcher waits for its interval and for missing files" {
     defer file.deinit();
     var watcher = ShaderWatcher.init(testing.allocator);
     defer watcher.deinit();
-    watcher.poll_interval_ns = std.time.ns_per_hour;
+    // Longer than any computer has been running (ENG-8270)
+    watcher.poll_interval_ns = std.math.maxInt(u64);
     try watcher.watch(file.path, .{});
     try testing.expectEqual(0, try watcher.poll());
     try file.write(longer);
