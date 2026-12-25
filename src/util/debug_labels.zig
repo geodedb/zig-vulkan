@@ -54,29 +54,46 @@ pub const Category = enum {
     }
 };
 
+/// A label or object name as Vulkan wants it: ended by a zero byte. Names that
+/// do not fit are cut off between two characters, as they must stay UTF-8.
+pub const LabelText = struct {
+    buffer: [capacity:0]u8,
+
+    pub const capacity = 255;
+
+    pub fn init(name: []const u8) LabelText {
+        var len = @min(name.len, capacity);
+        if (len < name.len) {
+            while (len > 0 and name[len] & 0xc0 == 0x80) len -= 1;
+        }
+        // Also ends the text at a zero byte inside the name.
+        var text = LabelText{ .buffer = @splat(0) };
+        @memcpy(text.buffer[0..len], name[0..len]);
+        return text;
+    }
+
+    pub fn ptr(self: *const LabelText) [*:0]const u8 {
+        return &self.buffer;
+    }
+};
+
 /// Debug utilities manager
+///
+/// Every function does nothing unless the context was created with
+/// `Options.enable_debug_utils`.
 pub const DebugUtils = struct {
     const Self = @This();
 
     ctx: *Context,
     enabled: bool,
-    label_stack: std.ArrayListUnmanaged([]const u8),
-    allocator: std.mem.Allocator,
+    /// Open queue labels, so that `endQueueLabel` never ends one too many
+    queue_label_depth: u32 = 0,
 
-    pub fn init(allocator: std.mem.Allocator, ctx: *Context) Self {
-        // Check if debug utils extension is available
-        const enabled = ctx.device_api.cmdBeginDebugUtilsLabelEXT != null;
-
+    pub fn init(ctx: *Context) Self {
         return .{
             .ctx = ctx,
-            .enabled = enabled,
-            .label_stack = .{},
-            .allocator = allocator,
+            .enabled = ctx.options.enable_debug_utils and ctx.instance_dispatch.vkCmdBeginDebugUtilsLabelEXT != null,
         };
-    }
-
-    pub fn deinit(self: *Self) void {
-        self.label_stack.deinit(self.allocator);
     }
 
     /// Check if debug labels are enabled
@@ -87,181 +104,108 @@ pub const DebugUtils = struct {
     // ============ Queue Labels ============
 
     /// Begin a queue label region
-    pub fn beginQueueLabel(
-        self: *Self,
-        queue: types.Queue,
-        name: []const u8,
-        category: Category,
-    ) void {
+    pub fn beginQueueLabel(self: *Self, queue: types.Queue, name: []const u8, category: Category) void {
         if (!self.enabled) return;
-
-        const label_info = types.DebugUtilsLabelEXT{
-            .s_type = .debug_utils_label_ext,
-            .p_next = null,
-            .p_label_name = name.ptr,
-            .color = category.getColor(),
-        };
-
-        self.ctx.device_api.queueBeginDebugUtilsLabelEXT(queue, &label_info);
-        self.label_stack.append(self.allocator, name) catch |e| {
-            std.log.debug("DebugUtils.beginQueueLabel: failed to track label stack: {s} - endQueueLabel may be unbalanced", .{
-                @errorName(e),
-            });
-        };
+        const beginLabel = self.ctx.instance_dispatch.vkQueueBeginDebugUtilsLabelEXT orelse return;
+        const text = LabelText.init(name);
+        beginLabel(queue, &.{ .p_label_name = text.ptr(), .color = category.getColor() });
+        self.queue_label_depth += 1;
     }
 
     /// End a queue label region
     pub fn endQueueLabel(self: *Self, queue: types.Queue) void {
-        if (!self.enabled) return;
-
-        self.ctx.device_api.queueEndDebugUtilsLabelEXT(queue);
-        if (self.label_stack.items.len > 0) {
-            _ = self.label_stack.pop();
-        }
+        if (!self.enabled or self.queue_label_depth == 0) return;
+        const endLabel = self.ctx.instance_dispatch.vkQueueEndDebugUtilsLabelEXT orelse return;
+        endLabel(queue);
+        self.queue_label_depth -= 1;
     }
 
     /// Insert a queue marker
-    pub fn insertQueueLabel(
-        self: *Self,
-        queue: types.Queue,
-        name: []const u8,
-        category: Category,
-    ) void {
+    pub fn insertQueueLabel(self: *Self, queue: types.Queue, name: []const u8, category: Category) void {
         if (!self.enabled) return;
-
-        const label_info = types.DebugUtilsLabelEXT{
-            .s_type = .debug_utils_label_ext,
-            .p_next = null,
-            .p_label_name = name.ptr,
-            .color = category.getColor(),
-        };
-
-        self.ctx.device_api.queueInsertDebugUtilsLabelEXT(queue, &label_info);
+        const insertLabel = self.ctx.instance_dispatch.vkQueueInsertDebugUtilsLabelEXT orelse return;
+        const text = LabelText.init(name);
+        insertLabel(queue, &.{ .p_label_name = text.ptr(), .color = category.getColor() });
     }
 
     // ============ Command Buffer Labels ============
 
     /// Begin a command buffer label region
-    pub fn beginCmdLabel(
-        self: *Self,
-        cmd: types.CommandBuffer,
-        name: []const u8,
-        category: Category,
-    ) void {
-        if (!self.enabled) return;
-
-        const label_info = types.DebugUtilsLabelEXT{
-            .s_type = .debug_utils_label_ext,
-            .p_next = null,
-            .p_label_name = name.ptr,
-            .color = category.getColor(),
-        };
-
-        self.ctx.device_api.cmdBeginDebugUtilsLabelEXT(cmd, &label_info);
+    pub fn beginCmdLabel(self: *Self, cmd: types.CommandBuffer, name: []const u8, category: Category) void {
+        self.beginCmdLabelWithColor(cmd, name, category.getColor());
     }
 
     /// Begin with custom color
-    pub fn beginCmdLabelWithColor(
-        self: *Self,
-        cmd: types.CommandBuffer,
-        name: []const u8,
-        color: [4]f32,
-    ) void {
+    pub fn beginCmdLabelWithColor(self: *Self, cmd: types.CommandBuffer, name: []const u8, color: [4]f32) void {
         if (!self.enabled) return;
-
-        const label_info = types.DebugUtilsLabelEXT{
-            .s_type = .debug_utils_label_ext,
-            .p_next = null,
-            .p_label_name = name.ptr,
-            .color = color,
-        };
-
-        self.ctx.device_api.cmdBeginDebugUtilsLabelEXT(cmd, &label_info);
+        const text = LabelText.init(name);
+        self.ctx.beginDebugLabel(cmd, text.ptr(), color);
     }
 
     /// End a command buffer label region
     pub fn endCmdLabel(self: *Self, cmd: types.CommandBuffer) void {
         if (!self.enabled) return;
-        self.ctx.device_api.cmdEndDebugUtilsLabelEXT(cmd);
+        self.ctx.endDebugLabel(cmd);
     }
 
     /// Insert a command buffer marker
-    pub fn insertCmdLabel(
-        self: *Self,
-        cmd: types.CommandBuffer,
-        name: []const u8,
-        category: Category,
-    ) void {
+    pub fn insertCmdLabel(self: *Self, cmd: types.CommandBuffer, name: []const u8, category: Category) void {
         if (!self.enabled) return;
-
-        const label_info = types.DebugUtilsLabelEXT{
-            .s_type = .debug_utils_label_ext,
-            .p_next = null,
-            .p_label_name = name.ptr,
-            .color = category.getColor(),
-        };
-
-        self.ctx.device_api.cmdInsertDebugUtilsLabelEXT(cmd, &label_info);
+        const text = LabelText.init(name);
+        self.ctx.insertDebugLabel(cmd, text.ptr(), category.getColor());
     }
 
     // ============ Object Naming ============
 
     /// Set debug name for a buffer
     pub fn setBufferName(self: *Self, buffer: types.Buffer, name: []const u8) void {
-        self.setObjectName(.buffer, @intFromEnum(buffer), name);
+        self.setObjectName(.buffer, @intFromPtr(buffer), name);
     }
 
     /// Set debug name for an image
     pub fn setImageName(self: *Self, image: types.Image, name: []const u8) void {
-        self.setObjectName(.image, @intFromEnum(image), name);
+        self.setObjectName(.image, @intFromPtr(image), name);
     }
 
     /// Set debug name for a pipeline
     pub fn setPipelineName(self: *Self, pipeline: types.Pipeline, name: []const u8) void {
-        self.setObjectName(.pipeline, @intFromEnum(pipeline), name);
+        self.setObjectName(.pipeline, @intFromPtr(pipeline), name);
     }
 
     /// Set debug name for a descriptor set
     pub fn setDescriptorSetName(self: *Self, set: types.DescriptorSet, name: []const u8) void {
-        self.setObjectName(.descriptor_set, @intFromEnum(set), name);
+        self.setObjectName(.descriptor_set, @intFromPtr(set), name);
     }
 
     /// Set debug name for a command buffer
     pub fn setCommandBufferName(self: *Self, cmd: types.CommandBuffer, name: []const u8) void {
-        self.setObjectName(.command_buffer, @intFromEnum(cmd), name);
+        self.setObjectName(.command_buffer, @intFromPtr(cmd), name);
     }
 
     /// Set debug name for a queue
     pub fn setQueueName(self: *Self, queue: types.Queue, name: []const u8) void {
-        self.setObjectName(.queue, @intFromEnum(queue), name);
+        self.setObjectName(.queue, @intFromPtr(queue), name);
     }
 
     /// Set debug name for a shader module
     pub fn setShaderModuleName(self: *Self, module: types.ShaderModule, name: []const u8) void {
-        self.setObjectName(.shader_module, @intFromEnum(module), name);
+        self.setObjectName(.shader_module, @intFromPtr(module), name);
     }
 
     /// Set debug name for any object
-    pub fn setObjectName(
-        self: *Self,
-        object_type: types.ObjectType,
-        handle: u64,
-        name: []const u8,
-    ) void {
+    pub fn setObjectName(self: *Self, object_type: types.ObjectType, handle: u64, name: []const u8) void {
         if (!self.enabled) return;
-
-        const name_info = types.DebugUtilsObjectNameInfoEXT{
-            .s_type = .debug_utils_object_name_info_ext,
-            .p_next = null,
-            .object_type = object_type,
+        const setName = self.ctx.instance_dispatch.vkSetDebugUtilsObjectNameEXT orelse return;
+        const text = LabelText.init(name);
+        const result = setName(self.ctx.device, &.{
+            .object_type = @enumFromInt(@intFromEnum(object_type)),
             .object_handle = handle,
-            .p_object_name = name.ptr,
-        };
-
-        _ = self.ctx.device_api.setDebugUtilsObjectNameEXT(self.ctx.device, &name_info);
+            .p_object_name = text.ptr(),
+        });
+        if (result != .success) std.log.warn("DebugUtils: cannot name an object: {any}", .{result});
     }
 
-    /// Set debug tag for an object (arbitrary data)
+    /// Set debug tag for an object (arbitrary data, at least one byte)
     pub fn setObjectTag(
         self: *Self,
         object_type: types.ObjectType,
@@ -269,19 +213,16 @@ pub const DebugUtils = struct {
         tag_name: u64,
         data: []const u8,
     ) void {
-        if (!self.enabled) return;
-
-        const tag_info = types.DebugUtilsObjectTagInfoEXT{
-            .s_type = .debug_utils_object_tag_info_ext,
-            .p_next = null,
+        if (!self.enabled or data.len == 0) return;
+        const setTag = self.ctx.instance_dispatch.vkSetDebugUtilsObjectTagEXT orelse return;
+        const result = setTag(self.ctx.device, &.{
             .object_type = object_type,
             .object_handle = handle,
             .tag_name = tag_name,
             .tag_size = data.len,
             .p_tag = data.ptr,
-        };
-
-        _ = self.ctx.device_api.setDebugUtilsObjectTagEXT(self.ctx.device, &tag_info);
+        });
+        if (result != .success) std.log.warn("DebugUtils: cannot tag an object: {any}", .{result});
     }
 };
 
@@ -372,7 +313,7 @@ pub const LabeledRecorder = struct {
         z: u32,
     ) *Self {
         self.debug.beginCmdLabel(self.cmd, name, .compute);
-        self.debug.ctx.device_api.cmdDispatch(self.cmd, x, y, z);
+        self.debug.ctx.device_dispatch.vkCmdDispatch.?(self.cmd, x, y, z);
         self.debug.endCmdLabel(self.cmd);
         return self;
     }
@@ -395,7 +336,7 @@ pub const LabeledRecorder = struct {
             .dst_access_mask = dst_access,
         };
 
-        self.debug.ctx.device_api.cmdPipelineBarrier(
+        self.debug.ctx.device_dispatch.vkCmdPipelineBarrier.?(
             self.cmd,
             src_stage,
             dst_stage,
@@ -435,6 +376,18 @@ pub fn timedLabel(
 }
 
 // Tests
+test "ENG-8270 label text ends with a zero byte and stays valid UTF-8" {
+    try std.testing.expectEqualStrings("pass", std.mem.span(LabelText.init("pass").ptr()));
+    try std.testing.expectEqualStrings("", std.mem.span(LabelText.init("").ptr()));
+    // A slice of a longer string: nothing after it may appear.
+    try std.testing.expectEqualStrings("pa", std.mem.span(LabelText.init("pass"[0..2]).ptr()));
+
+    const long = "x" ** 254 ++ "\u{20ac}" ++ "y";
+    const cut = LabelText.init(long);
+    try std.testing.expectEqualStrings("x" ** 254, std.mem.span(cut.ptr()));
+    try std.testing.expectEqual(255, std.mem.span(LabelText.init("x" ** 300).ptr()).len);
+}
+
 test "Category colors" {
     const compute_color = Category.compute.getColor();
     try std.testing.expectEqual(@as(f32, 0.2), compute_color[0]);

@@ -59,10 +59,12 @@ pub fn build(b: *std.Build) void {
 
     // Get thread_pool dependency if enabled
     const tp_mod: ?*std.Build.Module = if (enable_tp) blk: {
-        const tp_dep = b.dependency("thread_pool", .{
+        // Lazy, so consumers that pass -Dthread_pool=false never fetch it. When
+        // it is null the build runner fetches the package and runs this again.
+        const tp_dep = b.lazyDependency("thread_pool", .{
             .target = target,
             .optimize = optimize,
-        });
+        }) orelse break :blk null;
         break :blk tp_dep.module("thread_pool");
     } else null;
 
@@ -208,6 +210,10 @@ pub fn build(b: *std.Build) void {
     const run_lib_tests = b.addRunArtifact(lib_tests);
     test_step.dependOn(&run_lib_tests.step);
 
+    // `parallel` is a module of its own, whose tests the library tests leave out.
+    const parallel_tests: ?*std.Build.Step.Compile = if (parallel_mod) |pm| b.addTest(.{ .root_module = pm }) else null;
+    if (parallel_tests) |tests| test_step.dependOn(&b.addRunArtifact(tests).step);
+
     // Observability seam tests. Two test roots:
     //
     //   - observability_disabled_test.zig: runs under BOTH flag values.
@@ -258,6 +264,7 @@ pub fn build(b: *std.Build) void {
     const integration_test_step = b.step("test-integration", "Run integration tests (requires Vulkan)");
 
     const integration_tests = b.addTest(.{
+        .name = "integration-tests",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/integration.zig"),
             .target = target,
@@ -269,7 +276,41 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_integration_tests = b.addRunArtifact(integration_tests);
+    // What the tests find depends on the drivers, which the cache does not know.
+    run_integration_tests.has_side_effects = true;
     integration_test_step.dependOn(&run_integration_tests.step);
+
+    // The higher-level features, on every device of the system
+    const device_tests = b.addTest(.{
+        .name = "device-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/device_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "vulkan", .module = vulkan_mod },
+            },
+        }),
+    });
+    const run_device_tests = b.addRunArtifact(device_tests);
+    run_device_tests.has_side_effects = true;
+    integration_test_step.dependOn(&run_device_tests.step);
+
+    // For scripts/test-validated.sh, which runs them by itself
+    const install_tests_step = b.step("install-tests", "Install the integration tests as programs in tests/");
+    for ([_]*std.Build.Step.Compile{ integration_tests, device_tests }) |tests| {
+        const install = b.addInstallArtifact(tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } });
+        install_tests_step.dependOn(&install.step);
+    }
+
+    // Compiles the unit and integration tests without running them, so that
+    // targets other than the host can be checked with -Dtarget.
+    const test_compile_step = b.step("test-compile", "Compile all tests without running them");
+    for ([_]*std.Build.Step.Compile{ lib_tests, disabled_obs_tests, enabled_obs_tests, integration_tests, device_tests }) |tests| {
+        test_compile_step.dependOn(&tests.step);
+    }
+    if (parallel_tests) |tests| test_compile_step.dependOn(&tests.step);
 
     // ==========================================================================
     // Benchmarks
@@ -302,6 +343,24 @@ pub fn build(b: *std.Build) void {
     // ==========================================================================
 
     const examples_step = b.step("examples", "Build all examples");
+
+    // Examples without anything of their own to set up
+    for ([_][]const u8{ "compute_graph", "mock_testing", "shader_compiler" }) |name| {
+        const exe = b.addExecutable(.{
+            .name = name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.fmt("examples/{s}.zig", .{name})),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "vulkan", .module = vulkan_mod },
+                },
+            }),
+        });
+        b.installArtifact(exe);
+        examples_step.dependOn(&exe.step);
+    }
 
     // Vector Add example
     const vector_add_exe = b.addExecutable(.{

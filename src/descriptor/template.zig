@@ -11,10 +11,14 @@
 //! - Pre-compiled update templates
 //! - Batch updates with minimal overhead
 //! - Support for push descriptors
-//! - Template caching by layout
+//! - Template caching by name
+//!
+//! Templates need a context for Vulkan 1.1 (`Options.min_api_version`), push
+//! descriptors one with `Options.features.push_descriptor`.
 
 const std = @import("std");
 const types = @import("../vk/types.zig");
+const err = @import("../vk/error.zig");
 const Context = @import("../compute/context.zig").Context;
 
 /// Entry in a descriptor update template
@@ -29,26 +33,26 @@ pub const TemplateEntry = struct {
     descriptor_type: types.DescriptorType,
     /// Offset in the data blob where this entry's data starts
     offset: usize,
-    /// Stride between array elements (0 for single descriptors)
+    /// Stride between array elements (0 for tightly packed ones)
     stride: usize = 0,
 };
 
-/// Data for buffer descriptor updates
-pub const BufferData = struct {
+/// Data for buffer descriptor updates, laid out as Vulkan reads it
+pub const BufferData = extern struct {
     buffer: ?types.Buffer = null,
     offset: u64 = 0,
-    range: u64 = 0, // 0 means whole size
+    range: u64 = types.WHOLE_SIZE,
 };
 
-/// Data for image descriptor updates
-pub const ImageData = struct {
+/// Data for image descriptor updates, laid out as Vulkan reads it
+pub const ImageData = extern struct {
     sampler: ?types.Sampler = null,
     image_view: ?types.ImageView = null,
     image_layout: types.ImageLayout = .general,
 };
 
 /// Data for texel buffer views
-pub const TexelBufferData = struct {
+pub const TexelBufferData = extern struct {
     buffer_view: ?types.BufferView = null,
 };
 
@@ -59,6 +63,9 @@ pub const DescriptorData = union {
     texel_buffer: TexelBufferData,
 };
 
+/// Alignment of the data for `UpdateTemplate.update`
+pub const data_alignment = @alignOf(BufferData);
+
 /// Pre-compiled descriptor update template
 pub const UpdateTemplate = struct {
     const Self = @This();
@@ -67,10 +74,10 @@ pub const UpdateTemplate = struct {
     ctx: *Context,
 
     /// Vulkan descriptor update template handle
-    handle: ?types.DescriptorUpdateTemplate = null,
+    handle: types.DescriptorUpdateTemplate,
 
     /// Template entries for reference
-    entries: []TemplateEntry,
+    entries: []const TemplateEntry,
 
     /// Associated descriptor set layout
     layout: types.DescriptorSetLayout,
@@ -81,6 +88,8 @@ pub const UpdateTemplate = struct {
     /// Name for debugging
     name: []const u8,
 
+    /// Copies `entries` and `name`. Returns FeatureNotPresent unless the
+    /// context is for Vulkan 1.1 or later.
     pub fn init(
         allocator: std.mem.Allocator,
         ctx: *Context,
@@ -88,85 +97,39 @@ pub const UpdateTemplate = struct {
         entries: []const TemplateEntry,
         name: []const u8,
     ) !Self {
-        // Calculate total data size and validate entries
-        var data_size: usize = 0;
-        for (entries) |entry| {
-            const entry_size = switch (entry.descriptor_type) {
-                .uniform_buffer,
-                .storage_buffer,
-                .uniform_buffer_dynamic,
-                .storage_buffer_dynamic,
-                => @sizeOf(BufferData),
+        if (!ctx.supportsApiVersion(types.API_VERSION_1_1)) return err.Error.FeatureNotPresent;
+        if (entries.len == 0) return err.Error.InvalidArgument;
 
-                .sampler,
-                .combined_image_sampler,
-                .sampled_image,
-                .storage_image,
-                .input_attachment,
-                => @sizeOf(ImageData),
-
-                .uniform_texel_buffer,
-                .storage_texel_buffer,
-                => @sizeOf(TexelBufferData),
-
-                else => return error.UnsupportedDescriptorType,
-            };
-
-            const end_offset = entry.offset + entry_size * entry.descriptor_count;
-            if (end_offset > data_size) {
-                data_size = end_offset;
-            }
-        }
-
-        // Copy entries
-        const owned_entries = try allocator.alloc(TemplateEntry, entries.len);
-        @memcpy(owned_entries, entries);
-
-        // Copy name
-        const owned_name = try allocator.dupe(u8, name);
-
-        // Build Vulkan template entries
         const vk_entries = try allocator.alloc(types.DescriptorUpdateTemplateEntry, entries.len);
         defer allocator.free(vk_entries);
-
-        for (entries, 0..) |entry, i| {
-            vk_entries[i] = .{
+        var data_size: usize = 0;
+        for (entries, vk_entries) |entry, *vk_entry| {
+            const size = descriptorSize(entry.descriptor_type) orelse return error.UnsupportedDescriptorType;
+            if (entry.descriptor_count == 0 or entry.offset % data_alignment != 0) return err.Error.InvalidArgument;
+            vk_entry.* = .{
                 .dst_binding = entry.binding,
                 .dst_array_element = entry.array_element,
                 .descriptor_count = entry.descriptor_count,
                 .descriptor_type = entry.descriptor_type,
                 .offset = entry.offset,
-                .stride = if (entry.stride > 0) entry.stride else getDefaultStride(entry.descriptor_type),
+                .stride = if (entry.stride > 0) entry.stride else size,
             };
+            data_size = @max(data_size, entry.offset + vk_entry.stride * (entry.descriptor_count - 1) + size);
         }
 
-        // Create the template
+        const owned_entries = try allocator.dupe(TemplateEntry, entries);
+        errdefer allocator.free(owned_entries);
+        const owned_name = try allocator.dupe(u8, name);
+        errdefer allocator.free(owned_name);
+
         const create_info = types.DescriptorUpdateTemplateCreateInfo{
-            .s_type = .descriptor_update_template_create_info,
-            .p_next = null,
-            .flags = 0,
             .descriptor_update_entry_count = @intCast(vk_entries.len),
             .p_descriptor_update_entries = vk_entries.ptr,
-            .template_type = .descriptor_set,
             .descriptor_set_layout = layout,
-            .pipeline_bind_point = .compute, // Not used for descriptor_set type
-            .pipeline_layout = null,
-            .set = 0,
         };
-
-        var handle: ?types.DescriptorUpdateTemplate = null;
-        const result = ctx.device_api.createDescriptorUpdateTemplate(
-            ctx.device,
-            &create_info,
-            null,
-            @ptrCast(&handle),
-        );
-
-        if (result != .success) {
-            allocator.free(owned_entries);
-            allocator.free(owned_name);
-            return error.TemplateCreationFailed;
-        }
+        var handle: types.DescriptorUpdateTemplate = undefined;
+        const result = ctx.device_dispatch.vkCreateDescriptorUpdateTemplate.?(ctx.device, &create_info, null, &handle);
+        if (result != .success) return err.fromVkResult(result);
 
         return .{
             .allocator = allocator,
@@ -180,60 +143,44 @@ pub const UpdateTemplate = struct {
     }
 
     pub fn deinit(self: *Self) void {
-        if (self.handle) |h| {
-            self.ctx.device_api.destroyDescriptorUpdateTemplate(
-                self.ctx.device,
-                h,
-                null,
-            );
-        }
+        self.ctx.device_dispatch.vkDestroyDescriptorUpdateTemplate.?(self.ctx.device, self.handle, null);
         self.allocator.free(self.entries);
         self.allocator.free(self.name);
         self.* = undefined;
     }
 
-    /// Update a descriptor set using this template
-    pub fn update(self: *Self, descriptor_set: types.DescriptorSet, data: []const u8) void {
-        // Runtime bounds check (debug.assert is stripped in Release)
-        if (data.len < self.data_size) {
-            std.log.err("DescriptorTemplate.update: data buffer too small ({d} < {d} bytes required)", .{
-                data.len,
-                self.data_size,
-            });
-            return;
-        }
-
-        self.ctx.device_api.updateDescriptorSetWithTemplate(
-            self.ctx.device,
-            descriptor_set,
-            self.handle,
-            @ptrCast(data.ptr),
-        );
-    }
-
-    fn getDefaultStride(desc_type: types.DescriptorType) usize {
-        return switch (desc_type) {
-            .uniform_buffer,
-            .storage_buffer,
-            .uniform_buffer_dynamic,
-            .storage_buffer_dynamic,
-            => @sizeOf(BufferData),
-
-            .sampler,
-            .combined_image_sampler,
-            .sampled_image,
-            .storage_image,
-            .input_attachment,
-            => @sizeOf(ImageData),
-
-            .uniform_texel_buffer,
-            .storage_texel_buffer,
-            => @sizeOf(TexelBufferData),
-
-            else => @sizeOf(BufferData), // Fallback
-        };
+    /// Update a descriptor set using this template. Returns InvalidArgument if
+    /// `data` is shorter than `data_size` or not aligned to `data_alignment`.
+    pub fn update(self: *const Self, descriptor_set: types.DescriptorSet, data: []const u8) err.Error!void {
+        if (data.len < self.data_size) return err.Error.InvalidArgument;
+        if (!std.mem.isAligned(@intFromPtr(data.ptr), data_alignment)) return err.Error.InvalidArgument;
+        self.ctx.device_dispatch.vkUpdateDescriptorSetWithTemplate.?(self.ctx.device, descriptor_set, self.handle, data.ptr);
     }
 };
+
+/// How many bytes of data one descriptor takes, or null if not supported
+fn descriptorSize(descriptor_type: types.DescriptorType) ?usize {
+    return switch (descriptor_type) {
+        .uniform_buffer,
+        .storage_buffer,
+        .uniform_buffer_dynamic,
+        .storage_buffer_dynamic,
+        => @sizeOf(BufferData),
+
+        .sampler,
+        .combined_image_sampler,
+        .sampled_image,
+        .storage_image,
+        .input_attachment,
+        => @sizeOf(ImageData),
+
+        .uniform_texel_buffer,
+        .storage_texel_buffer,
+        => @sizeOf(TexelBufferData),
+
+        else => null,
+    };
+}
 
 /// Builder for constructing update templates
 pub const TemplateBuilder = struct {
@@ -345,6 +292,8 @@ pub const TemplateBuilder = struct {
 };
 
 /// Helper for building update data blobs
+/// The blob needs `align(data_alignment)`. A range of 0 means the whole buffer
+/// from the offset on.
 /// All write methods include bounds checking to prevent buffer overflows.
 pub const UpdateDataBuilder = struct {
     const Self = @This();
@@ -366,7 +315,7 @@ pub const UpdateDataBuilder = struct {
         const buf_data = BufferData{
             .buffer = buffer,
             .offset = offset,
-            .range = range,
+            .range = if (range == 0) types.WHOLE_SIZE else range,
         };
         @memcpy(
             self.data[self.offset..][0..@sizeOf(BufferData)],
@@ -411,7 +360,7 @@ pub const UpdateDataBuilder = struct {
         const buf_data = BufferData{
             .buffer = buffer,
             .offset = offset,
-            .range = range,
+            .range = if (range == 0) types.WHOLE_SIZE else range,
         };
         @memcpy(
             self.data[at..][0..@sizeOf(BufferData)],
@@ -479,13 +428,12 @@ pub const TemplateCache = struct {
     allocator: std.mem.Allocator,
     ctx: *Context,
     /// Maps template names to template pointers. Keys point to template-owned strings.
-    templates: std.StringHashMapUnmanaged(*UpdateTemplate),
+    templates: std.StringHashMapUnmanaged(*UpdateTemplate) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, ctx: *Context) Self {
         return .{
             .allocator = allocator,
             .ctx = ctx,
-            .templates = .{},
         };
     }
 
@@ -498,7 +446,8 @@ pub const TemplateCache = struct {
         self.templates.deinit(self.allocator);
     }
 
-    /// Get or create a template
+    /// Get or create a template. Returns InvalidArgument if the name stands for
+    /// a template with another layout or other entries.
     pub fn getOrCreate(
         self: *Self,
         name: []const u8,
@@ -506,13 +455,18 @@ pub const TemplateCache = struct {
         entries: []const TemplateEntry,
     ) !*UpdateTemplate {
         if (self.templates.get(name)) |template| {
+            if (template.layout != layout or template.entries.len != entries.len) return err.Error.InvalidArgument;
+            for (template.entries, entries) |known, entry| {
+                if (!std.meta.eql(known, entry)) return err.Error.InvalidArgument;
+            }
             return template;
         }
 
+        try self.templates.ensureUnusedCapacity(self.allocator, 1);
         const template = try self.allocator.create(UpdateTemplate);
+        errdefer self.allocator.destroy(template);
         template.* = try UpdateTemplate.init(self.allocator, self.ctx, layout, entries, name);
-
-        try self.templates.put(self.allocator, template.name, template);
+        self.templates.putAssumeCapacityNoClobber(template.name, template);
         return template;
     }
 
@@ -536,32 +490,38 @@ pub const TemplateCache = struct {
 };
 
 /// Push descriptor update helper
+///
+/// Needs a pipeline layout whose set was made with
+/// `DescriptorSetLayout.initPushDescriptor`.
 pub const PushDescriptorUpdater = struct {
     const Self = @This();
 
     ctx: *Context,
-    writes: std.ArrayListUnmanaged(types.WriteDescriptorSet),
-    buffer_infos: std.ArrayListUnmanaged(types.DescriptorBufferInfo),
-    image_infos: std.ArrayListUnmanaged(types.DescriptorImageInfo),
     allocator: std.mem.Allocator,
+    pushes: std.ArrayListUnmanaged(Push) = .empty,
+    writes: std.ArrayListUnmanaged(types.WriteDescriptorSet) = .empty,
+
+    const Push = struct {
+        binding: u32,
+        descriptor_type: types.DescriptorType,
+        info: union(enum) {
+            buffer: types.DescriptorBufferInfo,
+            image: types.DescriptorImageInfo,
+        },
+    };
 
     pub fn init(allocator: std.mem.Allocator, ctx: *Context) Self {
-        return .{
-            .ctx = ctx,
-            .allocator = allocator,
-            .writes = .{},
-            .buffer_infos = .{},
-            .image_infos = .{},
-        };
+        return .{ .ctx = ctx, .allocator = allocator };
     }
 
     pub fn deinit(self: *Self) void {
+        self.pushes.deinit(self.allocator);
         self.writes.deinit(self.allocator);
-        self.buffer_infos.deinit(self.allocator);
-        self.image_infos.deinit(self.allocator);
+        self.* = undefined;
     }
 
-    /// Add a buffer to push
+    /// Add a buffer to push. A range of 0 means the whole buffer from the
+    /// offset on.
     pub fn pushBuffer(
         self: *Self,
         binding: u32,
@@ -570,24 +530,16 @@ pub const PushDescriptorUpdater = struct {
         offset: u64,
         range: u64,
     ) !void {
-        const info_idx = self.buffer_infos.items.len;
-        try self.buffer_infos.append(self.allocator, .{
-            .buffer = buffer,
-            .offset = offset,
-            .range = range,
-        });
-
-        try self.writes.append(self.allocator, .{
-            .s_type = .write_descriptor_set,
-            .p_next = null,
-            .dst_set = null, // Not used for push descriptors
-            .dst_binding = binding,
-            .dst_array_element = 0,
-            .descriptor_count = 1,
+        // Vulkan has no dynamic offsets for push descriptors.
+        if (desc_type != .uniform_buffer and desc_type != .storage_buffer) return err.Error.InvalidArgument;
+        try self.pushes.append(self.allocator, .{
+            .binding = binding,
             .descriptor_type = desc_type,
-            .p_image_info = null,
-            .p_buffer_info = @ptrCast(&self.buffer_infos.items[info_idx]),
-            .p_texel_buffer_view = null,
+            .info = .{ .buffer = .{
+                .buffer = buffer,
+                .offset = offset,
+                .range = if (range == 0) types.WHOLE_SIZE else range,
+            } },
         });
     }
 
@@ -596,41 +548,40 @@ pub const PushDescriptorUpdater = struct {
         self: *Self,
         binding: u32,
         desc_type: types.DescriptorType,
-        sampler: types.Sampler,
-        image_view: types.ImageView,
+        sampler: ?types.Sampler,
+        image_view: ?types.ImageView,
         layout: types.ImageLayout,
     ) !void {
-        const info_idx = self.image_infos.items.len;
-        try self.image_infos.append(self.allocator, .{
-            .sampler = sampler,
-            .image_view = image_view,
-            .image_layout = layout,
-        });
-
-        try self.writes.append(self.allocator, .{
-            .s_type = .write_descriptor_set,
-            .p_next = null,
-            .dst_set = null, // Not used for push descriptors
-            .dst_binding = binding,
-            .dst_array_element = 0,
-            .descriptor_count = 1,
+        try self.pushes.append(self.allocator, .{
+            .binding = binding,
             .descriptor_type = desc_type,
-            .p_image_info = @ptrCast(&self.image_infos.items[info_idx]),
-            .p_buffer_info = null,
-            .p_texel_buffer_view = null,
+            .info = .{ .image = .{ .sampler = sampler, .image_view = image_view, .image_layout = layout } },
         });
     }
 
-    /// Execute push descriptor update
-    pub fn push(
-        self: *Self,
-        cmd: types.CommandBuffer,
-        layout: types.PipelineLayout,
-        set: u32,
-    ) void {
-        if (self.writes.items.len == 0) return;
+    /// Record the update. Returns FeatureNotPresent unless the context has
+    /// push descriptors.
+    pub fn push(self: *Self, cmd: types.CommandBuffer, layout: types.PipelineLayout, set: u32) err.Error!void {
+        if (!self.ctx.options.features.push_descriptor) return err.Error.FeatureNotPresent;
+        if (self.pushes.items.len == 0) return;
 
-        self.ctx.device_api.cmdPushDescriptorSetKHR(
+        // Only now, as the list may have moved while it grew.
+        self.writes.clearRetainingCapacity();
+        self.writes.ensureTotalCapacity(self.allocator, self.pushes.items.len) catch return err.Error.OutOfHostMemory;
+        for (self.pushes.items) |*entry| {
+            var write = types.WriteDescriptorSet{
+                .dst_set = null, // Not used for push descriptors
+                .dst_binding = entry.binding,
+                .descriptor_count = 1,
+                .descriptor_type = entry.descriptor_type,
+            };
+            switch (entry.info) {
+                .buffer => |*info| write.p_buffer_info = @ptrCast(info),
+                .image => |*info| write.p_image_info = @ptrCast(info),
+            }
+            self.writes.appendAssumeCapacity(write);
+        }
+        self.ctx.device_dispatch.vkCmdPushDescriptorSetKHR.?(
             cmd,
             .compute,
             layout,
@@ -642,13 +593,15 @@ pub const PushDescriptorUpdater = struct {
 
     /// Reset for next frame
     pub fn reset(self: *Self) void {
-        self.writes.clearRetainingCapacity();
-        self.buffer_infos.clearRetainingCapacity();
-        self.image_infos.clearRetainingCapacity();
+        self.pushes.clearRetainingCapacity();
     }
 };
 
 // Tests
+test {
+    _ = @import("template_test.zig");
+}
+
 test "TemplateBuilder basic" {
     var builder = TemplateBuilder.init(std.testing.allocator);
     defer builder.deinit();

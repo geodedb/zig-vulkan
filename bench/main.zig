@@ -13,11 +13,9 @@ const std = @import("std");
 const vulkan = @import("vulkan");
 const regression = @import("regression.zig");
 
-/// Zig 0.16.0 compat: libc-based monotonic timestamp (ns)
+/// Zig 0.16.0 compat: monotonic timestamp (ns)
 fn nanoTimestamp() i128 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+    return std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).nanoseconds;
 }
 
 const BenchmarkResult = struct {
@@ -398,7 +396,8 @@ fn benchGraphCompile() !void {
 }
 
 fn benchCompilerDetection() !void {
-    _ = vulkan.glsl.detectCompilers(g_allocator);
+    var info = vulkan.glsl.detectCompilers(g_allocator);
+    info.deinit(g_allocator);
 }
 
 pub fn main(init: std.process.Init.Minimal) !void {
@@ -409,7 +408,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     var args_list: std.ArrayList([:0]const u8) = .empty;
     defer args_list.deinit(allocator);
-    var args_iter = std.process.Args.Iterator.init(init.args);
+    var args_iter = try std.process.Args.Iterator.initAllocator(init.args, allocator);
+    defer args_iter.deinit();
     while (args_iter.next()) |arg| {
         try args_list.append(allocator, arg);
     }

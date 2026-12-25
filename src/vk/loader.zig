@@ -9,34 +9,50 @@
 //! The loader searches for the Vulkan library in standard locations:
 //! - Linux: libvulkan.so.1
 //! - Windows: vulkan-1.dll
-//! - macOS: libvulkan.1.dylib, libMoltenVK.dylib
+//!   (application directory, System32 and AddDllDirectory directories)
+//! - macOS: libvulkan.1.dylib, libvulkan.dylib, libMoltenVK.dylib
+//!   (executable directory, @rpath, /opt/homebrew/lib, /usr/local/lib)
 
 const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("types.zig");
 
-// Use platform-specific dynamic loading (std.DynLib has issues with function pointer calls)
-const c = if (builtin.os.tag == .windows) struct {
-    pub extern "kernel32" fn LoadLibraryA(lpLibFileName: [*:0]const u8) ?*anyopaque;
-    pub extern "kernel32" fn FreeLibrary(hLibModule: *anyopaque) c_int;
-    pub extern "kernel32" fn GetProcAddress(hModule: *anyopaque, lpProcName: [*:0]const u8) ?*anyopaque;
+/// LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: the application directory, System32 and
+/// directories the process added with AddDllDirectory. Unlike the legacy order
+/// this excludes the current directory and PATH, where a DLL can be planted.
+/// Graphics drivers install vulkan-1.dll in System32, but System32 alone would
+/// break applications that ship their own loader or a software implementation
+/// next to the executable. That directory is already trusted: Windows resolves
+/// the executable's own imports from it.
+const windows_load_flags: u32 = 0x1000;
 
-    pub inline fn dlopen(path: [*:0]const u8, _: c_int) ?*anyopaque {
-        return LoadLibraryA(path);
-    }
-    pub inline fn dlclose(handle: *anyopaque) c_int {
-        return FreeLibrary(handle);
-    }
-    pub inline fn dlsym(handle: *anyopaque, symbol: [*:0]const u8) ?*anyopaque {
-        return GetProcAddress(handle, symbol);
-    }
-    pub const RTLD_NOW: c_int = 0; // Unused on Windows
-} else struct {
+// Use platform-specific dynamic loading (std.DynLib has issues with function pointer calls)
+const c = if (builtin.os.tag == .windows) WindowsLibrary(struct {
+    pub extern "kernel32" fn LoadLibraryExA(lpLibFileName: [*:0]const u8, hFile: ?*anyopaque, dwFlags: u32) callconv(.winapi) ?*anyopaque;
+    pub extern "kernel32" fn FreeLibrary(hLibModule: *anyopaque) callconv(.winapi) c_int;
+    pub extern "kernel32" fn GetProcAddress(hModule: *anyopaque, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+}) else struct {
     pub extern "c" fn dlopen(path: [*:0]const u8, mode: c_int) ?*anyopaque;
     pub extern "c" fn dlclose(handle: *anyopaque) c_int;
     pub extern "c" fn dlsym(handle: *anyopaque, symbol: [*:0]const u8) ?*anyopaque;
     pub const RTLD_NOW: c_int = 2;
 };
+
+/// The dl* functions on top of `kernel32`, which tests replace to see the calls.
+fn WindowsLibrary(comptime kernel32: type) type {
+    return struct {
+        pub inline fn dlopen(path: [*:0]const u8, _: c_int) ?*anyopaque {
+            return kernel32.LoadLibraryExA(path, null, windows_load_flags);
+        }
+        pub inline fn dlclose(handle: *anyopaque) c_int {
+            return kernel32.FreeLibrary(handle);
+        }
+        pub inline fn dlsym(handle: *anyopaque, symbol: [*:0]const u8) ?*anyopaque {
+            return kernel32.GetProcAddress(handle, symbol);
+        }
+        pub const RTLD_NOW: c_int = 0; // Unused on Windows
+    };
+}
 
 /// Errors that can occur during Vulkan loading
 pub const LoadError = error{
@@ -48,26 +64,37 @@ pub const LoadError = error{
     OutOfMemory,
 };
 
-/// Platform-specific library names
-const LibraryNames = switch (builtin.os.tag) {
-    .linux, .freebsd, .openbsd, .netbsd => &[_][:0]const u8{
-        "libvulkan.so.1",
-        "libvulkan.so",
-        // Full paths as fallback
-        "/lib/x86_64-linux-gnu/libvulkan.so.1",
-        "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
-        "/usr/lib/libvulkan.so.1",
-    },
-    .windows => &[_][:0]const u8{
-        "vulkan-1.dll",
-    },
-    .macos, .ios, .tvos => &[_][:0]const u8{
-        "libvulkan.1.dylib",
-        "libvulkan.dylib",
-        "libMoltenVK.dylib",
-    },
-    else => &[_][:0]const u8{},
-};
+/// Library names or paths to try on `os`, in order. Takes the OS as a parameter
+/// so that every platform's list can be tested on any host.
+fn libraryNames(comptime os: std.Target.Os.Tag) []const [:0]const u8 {
+    return switch (os) {
+        .linux, .freebsd, .openbsd, .netbsd => &.{
+            "libvulkan.so.1",
+            "libvulkan.so",
+            // Full paths as fallback
+            "/lib/x86_64-linux-gnu/libvulkan.so.1",
+            "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+            "/usr/lib/libvulkan.so.1",
+        },
+        .windows => &.{
+            "vulkan-1.dll",
+        },
+        .macos, .ios, .tvos => comptime blk: {
+            // dyld may look for a bare name in the current directory, so give
+            // it directories. DYLD_LIBRARY_PATH still applies to these paths.
+            const directories = [_][:0]const u8{ "@executable_path/", "@rpath/", "/opt/homebrew/lib/", "/usr/local/lib/" };
+            const libraries = [_][:0]const u8{ "libvulkan.1.dylib", "libvulkan.dylib", "libMoltenVK.dylib" };
+            var paths: []const [:0]const u8 = &.{};
+            for (libraries) |library| {
+                for (directories) |directory| paths = paths ++ .{directory ++ library};
+            }
+            break :blk paths;
+        },
+        else => &.{},
+    };
+}
+
+const LibraryNames = libraryNames(builtin.os.tag);
 
 /// Global function pointer types
 pub const PfnGetInstanceProcAddr = *const fn (?types.Instance, [*:0]const u8) callconv(.c) ?PfnVoidFunction;
@@ -246,6 +273,10 @@ pub const InstanceDispatch = struct {
     vkCmdBeginDebugUtilsLabelEXT: ?PfnCmdBeginDebugUtilsLabelEXT = null,
     vkCmdEndDebugUtilsLabelEXT: ?PfnCmdEndDebugUtilsLabelEXT = null,
     vkCmdInsertDebugUtilsLabelEXT: ?PfnCmdInsertDebugUtilsLabelEXT = null,
+    vkSetDebugUtilsObjectTagEXT: ?PfnSetDebugUtilsObjectTagEXT = null,
+    vkQueueBeginDebugUtilsLabelEXT: ?PfnQueueBeginDebugUtilsLabelEXT = null,
+    vkQueueEndDebugUtilsLabelEXT: ?PfnQueueEndDebugUtilsLabelEXT = null,
+    vkQueueInsertDebugUtilsLabelEXT: ?PfnQueueInsertDebugUtilsLabelEXT = null,
 
     // Vulkan 1.1+ properties/features query (optional, for extensions)
     vkGetPhysicalDeviceProperties2: ?PfnGetPhysicalDeviceProperties2 = null,
@@ -272,6 +303,10 @@ pub const InstanceDispatch = struct {
     pub const PfnCmdBeginDebugUtilsLabelEXT = *const fn (types.CommandBuffer, *const types.DebugUtilsLabelEXT) callconv(.c) void;
     pub const PfnCmdEndDebugUtilsLabelEXT = *const fn (types.CommandBuffer) callconv(.c) void;
     pub const PfnCmdInsertDebugUtilsLabelEXT = *const fn (types.CommandBuffer, *const types.DebugUtilsLabelEXT) callconv(.c) void;
+    pub const PfnSetDebugUtilsObjectTagEXT = *const fn (types.Device, *const types.DebugUtilsObjectTagInfoEXT) callconv(.c) types.Result;
+    pub const PfnQueueBeginDebugUtilsLabelEXT = *const fn (types.Queue, *const types.DebugUtilsLabelEXT) callconv(.c) void;
+    pub const PfnQueueEndDebugUtilsLabelEXT = *const fn (types.Queue) callconv(.c) void;
+    pub const PfnQueueInsertDebugUtilsLabelEXT = *const fn (types.Queue, *const types.DebugUtilsLabelEXT) callconv(.c) void;
     pub const PfnGetPhysicalDeviceProperties2 = *const fn (types.PhysicalDevice, *types.PhysicalDeviceProperties2) callconv(.c) void;
     pub const PfnGetPhysicalDeviceFeatures2 = *const fn (types.PhysicalDevice, *types.PhysicalDeviceFeatures2) callconv(.c) void;
     pub const PfnGetPhysicalDeviceMemoryProperties2 = *const fn (types.PhysicalDevice, *types.PhysicalDeviceMemoryProperties2) callconv(.c) void;
@@ -315,6 +350,11 @@ pub const InstanceDispatch = struct {
         self.vkCmdBeginDebugUtilsLabelEXT = @ptrCast(base.getInstanceProcAddr(instance, "vkCmdBeginDebugUtilsLabelEXT"));
         self.vkCmdEndDebugUtilsLabelEXT = @ptrCast(base.getInstanceProcAddr(instance, "vkCmdEndDebugUtilsLabelEXT"));
         self.vkCmdInsertDebugUtilsLabelEXT = @ptrCast(base.getInstanceProcAddr(instance, "vkCmdInsertDebugUtilsLabelEXT"));
+
+        self.vkSetDebugUtilsObjectTagEXT = @ptrCast(base.getInstanceProcAddr(instance, "vkSetDebugUtilsObjectTagEXT"));
+        self.vkQueueBeginDebugUtilsLabelEXT = @ptrCast(base.getInstanceProcAddr(instance, "vkQueueBeginDebugUtilsLabelEXT"));
+        self.vkQueueEndDebugUtilsLabelEXT = @ptrCast(base.getInstanceProcAddr(instance, "vkQueueEndDebugUtilsLabelEXT"));
+        self.vkQueueInsertDebugUtilsLabelEXT = @ptrCast(base.getInstanceProcAddr(instance, "vkQueueInsertDebugUtilsLabelEXT"));
 
         // Vulkan 1.1+ functions (optional, needed for extension queries)
         self.vkGetPhysicalDeviceProperties2 = @ptrCast(base.getInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2"));
@@ -390,6 +430,28 @@ pub const InstanceDispatch = struct {
         var props: types.PhysicalDeviceMemoryProperties = undefined;
         self.vkGetPhysicalDeviceMemoryProperties.?(device, &props);
         return props;
+    }
+
+    /// Enumerate the extensions a physical device offers
+    pub fn enumerateDeviceExtensionProperties(
+        self: Self,
+        device: types.PhysicalDevice,
+        allocator: std.mem.Allocator,
+    ) VulkanError![]types.ExtensionProperties {
+        var count: u32 = 0;
+        var result = self.vkEnumerateDeviceExtensionProperties.?(device, null, &count, null);
+        if (result != .success and result != .incomplete) return mapVulkanError(result);
+
+        if (count == 0) return &[_]types.ExtensionProperties{};
+
+        const props = allocator.alloc(types.ExtensionProperties, count) catch return VulkanError.OutOfHostMemory;
+        result = self.vkEnumerateDeviceExtensionProperties.?(device, null, &count, props.ptr);
+        if (result != .success) {
+            allocator.free(props);
+            return mapVulkanError(result);
+        }
+
+        return props[0..count];
     }
 
     /// Create a logical device
@@ -474,6 +536,8 @@ pub const DeviceDispatch = struct {
     vkCmdPushConstants: ?*const fn (types.CommandBuffer, types.PipelineLayout, types.ShaderStageFlags, u32, u32, *const anyopaque) callconv(.c) void = null,
     vkCmdWriteTimestamp: ?*const fn (types.CommandBuffer, types.PipelineStageFlags, types.QueryPool, u32) callconv(.c) void = null,
     vkCmdResetQueryPool: ?*const fn (types.CommandBuffer, types.QueryPool, u32, u32) callconv(.c) void = null,
+    vkCmdBeginQuery: ?*const fn (types.CommandBuffer, types.QueryPool, u32, types.QueryControlFlags) callconv(.c) void = null,
+    vkCmdEndQuery: ?*const fn (types.CommandBuffer, types.QueryPool, u32) callconv(.c) void = null,
 
     // Synchronization
     vkCreateFence: ?*const fn (types.Device, *const types.FenceCreateInfo, ?*const anyopaque, *types.Fence) callconv(.c) types.Result = null,
@@ -513,6 +577,14 @@ pub const DeviceDispatch = struct {
     vkFreeDescriptorSets: ?*const fn (types.Device, types.DescriptorPool, u32, [*]const types.DescriptorSet) callconv(.c) types.Result = null,
     vkUpdateDescriptorSets: ?*const fn (types.Device, u32, [*]const types.WriteDescriptorSet, u32, ?[*]const types.CopyDescriptorSet) callconv(.c) void = null,
 
+    // Descriptor update templates (Vulkan 1.1+)
+    vkCreateDescriptorUpdateTemplate: ?*const fn (types.Device, *const types.DescriptorUpdateTemplateCreateInfo, ?*const anyopaque, *types.DescriptorUpdateTemplate) callconv(.c) types.Result = null,
+    vkDestroyDescriptorUpdateTemplate: ?*const fn (types.Device, types.DescriptorUpdateTemplate, ?*const anyopaque) callconv(.c) void = null,
+    vkUpdateDescriptorSetWithTemplate: ?*const fn (types.Device, types.DescriptorSet, types.DescriptorUpdateTemplate, *const anyopaque) callconv(.c) void = null,
+
+    // VK_KHR_push_descriptor (optional)
+    vkCmdPushDescriptorSetKHR: ?*const fn (types.CommandBuffer, types.PipelineBindPoint, types.PipelineLayout, u32, u32, [*]const types.WriteDescriptorSet) callconv(.c) void = null,
+
     // Pipelines
     vkCreateShaderModule: ?*const fn (types.Device, *const types.ShaderModuleCreateInfo, ?*const anyopaque, *types.ShaderModule) callconv(.c) types.Result = null,
     vkDestroyShaderModule: ?*const fn (types.Device, types.ShaderModule, ?*const anyopaque) callconv(.c) void = null,
@@ -523,6 +595,7 @@ pub const DeviceDispatch = struct {
     vkCreatePipelineCache: ?*const fn (types.Device, *const types.PipelineCacheCreateInfo, ?*const anyopaque, *types.PipelineCache) callconv(.c) types.Result = null,
     vkDestroyPipelineCache: ?*const fn (types.Device, types.PipelineCache, ?*const anyopaque) callconv(.c) void = null,
     vkGetPipelineCacheData: ?*const fn (types.Device, types.PipelineCache, *usize, ?*anyopaque) callconv(.c) types.Result = null,
+    vkMergePipelineCaches: ?*const fn (types.Device, types.PipelineCache, u32, [*]const types.PipelineCache) callconv(.c) types.Result = null,
 
     // Query pools
     vkCreateQueryPool: ?*const fn (types.Device, *const types.QueryPoolCreateInfo, ?*const anyopaque, *types.QueryPool) callconv(.c) types.Result = null,
@@ -585,6 +658,8 @@ pub const DeviceDispatch = struct {
         self.vkCmdPushConstants = @ptrCast(loader.get(get_proc, device, "vkCmdPushConstants"));
         self.vkCmdWriteTimestamp = @ptrCast(loader.get(get_proc, device, "vkCmdWriteTimestamp"));
         self.vkCmdResetQueryPool = @ptrCast(loader.get(get_proc, device, "vkCmdResetQueryPool"));
+        self.vkCmdBeginQuery = @ptrCast(loader.get(get_proc, device, "vkCmdBeginQuery"));
+        self.vkCmdEndQuery = @ptrCast(loader.get(get_proc, device, "vkCmdEndQuery"));
 
         // Synchronization
         self.vkCreateFence = @ptrCast(loader.get(get_proc, device, "vkCreateFence"));
@@ -623,6 +698,10 @@ pub const DeviceDispatch = struct {
         self.vkAllocateDescriptorSets = @ptrCast(loader.get(get_proc, device, "vkAllocateDescriptorSets"));
         self.vkFreeDescriptorSets = @ptrCast(loader.get(get_proc, device, "vkFreeDescriptorSets"));
         self.vkUpdateDescriptorSets = @ptrCast(loader.get(get_proc, device, "vkUpdateDescriptorSets"));
+        self.vkCreateDescriptorUpdateTemplate = @ptrCast(loader.get(get_proc, device, "vkCreateDescriptorUpdateTemplate"));
+        self.vkDestroyDescriptorUpdateTemplate = @ptrCast(loader.get(get_proc, device, "vkDestroyDescriptorUpdateTemplate"));
+        self.vkUpdateDescriptorSetWithTemplate = @ptrCast(loader.get(get_proc, device, "vkUpdateDescriptorSetWithTemplate"));
+        self.vkCmdPushDescriptorSetKHR = @ptrCast(loader.get(get_proc, device, "vkCmdPushDescriptorSetKHR"));
 
         // Pipelines
         self.vkCreateShaderModule = @ptrCast(loader.get(get_proc, device, "vkCreateShaderModule"));
@@ -634,6 +713,7 @@ pub const DeviceDispatch = struct {
         self.vkCreatePipelineCache = @ptrCast(loader.get(get_proc, device, "vkCreatePipelineCache"));
         self.vkDestroyPipelineCache = @ptrCast(loader.get(get_proc, device, "vkDestroyPipelineCache"));
         self.vkGetPipelineCacheData = @ptrCast(loader.get(get_proc, device, "vkGetPipelineCacheData"));
+        self.vkMergePipelineCaches = @ptrCast(loader.get(get_proc, device, "vkMergePipelineCaches"));
 
         // Query pools
         self.vkCreateQueryPool = @ptrCast(loader.get(get_proc, device, "vkCreateQueryPool"));
@@ -710,4 +790,54 @@ test "LibraryNames is not empty on supported platforms" {
     {
         try std.testing.expect(LibraryNames.len > 0);
     }
+}
+
+test "ENG-8108 macOS library paths never fall back to the current directory" {
+    const names = libraryNames(.macos);
+    for (names) |name| {
+        const anchored = name[0] == '/' or
+            std.mem.startsWith(u8, name, "@executable_path/") or
+            std.mem.startsWith(u8, name, "@rpath/");
+        if (!anchored) {
+            std.debug.print("dyld may load '{s}' from the current directory\n", .{name});
+            return error.UnanchoredLibraryName;
+        }
+    }
+
+    // The locations and the loader-before-MoltenVK order stay available.
+    var loader_index: ?usize = null;
+    var molten_index: ?usize = null;
+    for (names, 0..) |name, i| {
+        if (std.mem.eql(u8, name, "/opt/homebrew/lib/libvulkan.1.dylib")) loader_index = i;
+        if (std.mem.eql(u8, name, "/usr/local/lib/libMoltenVK.dylib")) molten_index = i;
+    }
+    try std.testing.expect(loader_index.? < molten_index.?);
+}
+
+test "ENG-8108 Windows library search excludes the current directory and PATH" {
+    // Any LOAD_LIBRARY_SEARCH_* flag replaces the legacy search order, which
+    // includes both. No flag (0) selects the legacy order.
+    const APPLICATION_DIR = 0x200;
+    const USER_DIRS = 0x400;
+    const SYSTEM32 = 0x800;
+    const DEFAULT_DIRS = 0x1000;
+    const search_flags = APPLICATION_DIR | USER_DIRS | SYSTEM32 | DEFAULT_DIRS;
+
+    const Kernel32 = struct {
+        var flags: ?u32 = null;
+        // The legacy function always searches both.
+        pub fn LoadLibraryA(_: [*:0]const u8) ?*anyopaque {
+            flags = 0;
+            return null;
+        }
+        pub fn LoadLibraryExA(_: [*:0]const u8, _: ?*anyopaque, dwFlags: u32) ?*anyopaque {
+            flags = dwFlags;
+            return null;
+        }
+    };
+    Kernel32.flags = null;
+    const library = WindowsLibrary(Kernel32);
+    try std.testing.expectEqual(@as(?*anyopaque, null), library.dlopen("vulkan-1.dll", library.RTLD_NOW));
+    try std.testing.expect(Kernel32.flags.? & search_flags != 0);
+    try std.testing.expect(Kernel32.flags.? & (SYSTEM32 | DEFAULT_DIRS) != 0);
 }

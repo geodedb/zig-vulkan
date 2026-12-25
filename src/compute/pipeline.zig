@@ -43,11 +43,9 @@
 const std = @import("std");
 const observability = @import("observability");
 
-/// Zig 0.16.0 compat: libc-based monotonic timestamp (ns)
+/// Zig 0.16.0 compat: monotonic timestamp (ns)
 fn nanoTimestamp() i128 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+    return std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).nanoseconds;
 }
 
 /// Zig 0.16.0 compat: get a global single-threaded Io instance
@@ -59,7 +57,6 @@ const types = @import("../vk/types.zig");
 const loader = @import("../vk/loader.zig");
 const err = @import("../vk/error.zig");
 const validation = @import("../util/validation.zig");
-const hot_reload = @import("../util/hot_reload.zig");
 const Context = @import("context.zig").Context;
 const Buffer = @import("buffer.zig").Buffer;
 
@@ -104,6 +101,13 @@ pub const ShaderModule = struct {
             return err.Error.InvalidSpirv;
         }
 
+        // Embedded files and slices of them can have any address.
+        if (!std.mem.isAligned(@intFromPtr(bytes.ptr), @alignOf(u32))) {
+            const copy = ctx.allocator.alloc(u32, bytes.len / 4) catch return err.Error.OutOfHostMemory;
+            defer ctx.allocator.free(copy);
+            @memcpy(std.mem.sliceAsBytes(copy), bytes);
+            return initFromSpirv(ctx, copy);
+        }
         const spirv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, bytes));
         return initFromSpirv(ctx, spirv);
     }
@@ -147,7 +151,10 @@ pub const DescriptorSetLayout = struct {
     handle: types.DescriptorSetLayout,
     device: types.Device,
     dispatch: loader.DeviceDispatch,
+    /// The bindings given to `init`, copied when `allocator` is set.
     bindings: []const DescriptorBinding,
+    /// Owns `bindings`; null when the layout was built without `init`.
+    allocator: ?std.mem.Allocator = null,
 
     const Self = @This();
 
@@ -159,61 +166,50 @@ pub const DescriptorSetLayout = struct {
     /// - max_per_stage_descriptor_sampled_images
     /// - max_per_stage_descriptor_storage_images
     pub fn init(ctx: *Context, bindings: []const DescriptorBinding) err.Error!Self {
-        // Validate against device limits in debug builds
-        if (builtin.mode == .Debug) {
-            const limits = ctx.device_properties.limits;
-            var storage_buffer_count: u32 = 0;
-            var uniform_buffer_count: u32 = 0;
-            var sampled_image_count: u32 = 0;
-            var storage_image_count: u32 = 0;
+        return initWithFlags(ctx, bindings, 0);
+    }
 
-            for (bindings) |b| {
-                switch (b.descriptor_type) {
-                    .storage_buffer, .storage_buffer_dynamic => {
-                        storage_buffer_count += b.count;
-                    },
-                    .uniform_buffer, .uniform_buffer_dynamic => {
-                        uniform_buffer_count += b.count;
-                    },
-                    .sampled_image, .combined_image_sampler => {
-                        sampled_image_count += b.count;
-                    },
-                    .storage_image => {
-                        storage_image_count += b.count;
-                    },
-                    else => {},
-                }
-            }
+    /// Create a layout for push descriptors, see `PushDescriptorUpdater`. No
+    /// descriptor set can have it. Returns FeatureNotPresent unless the context
+    /// was created with `Options.features.push_descriptor`.
+    pub fn initPushDescriptor(ctx: *Context, bindings: []const DescriptorBinding) err.Error!Self {
+        const push_descriptor_bit = 0x1; // VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR
+        if (!ctx.options.features.push_descriptor) return err.Error.FeatureNotPresent;
+        for (bindings) |binding| switch (binding.descriptor_type) {
+            .uniform_buffer_dynamic, .storage_buffer_dynamic => return err.Error.InvalidArgument,
+            else => {},
+        };
+        return initWithFlags(ctx, bindings, push_descriptor_bit);
+    }
 
-            if (storage_buffer_count > limits.max_per_stage_descriptor_storage_buffers) {
-                std.log.err("[Vulkan] DescriptorSetLayout exceeds device limits: {d} storage buffers > max {d}", .{
-                    storage_buffer_count,
-                    limits.max_per_stage_descriptor_storage_buffers,
-                });
-                return err.Error.InvalidArgument;
-            }
-            if (uniform_buffer_count > limits.max_per_stage_descriptor_uniform_buffers) {
-                std.log.err("[Vulkan] DescriptorSetLayout exceeds device limits: {d} uniform buffers > max {d}", .{
-                    uniform_buffer_count,
-                    limits.max_per_stage_descriptor_uniform_buffers,
-                });
-                return err.Error.InvalidArgument;
-            }
-            if (sampled_image_count > limits.max_per_stage_descriptor_sampled_images) {
-                std.log.err("[Vulkan] DescriptorSetLayout exceeds device limits: {d} sampled images > max {d}", .{
-                    sampled_image_count,
-                    limits.max_per_stage_descriptor_sampled_images,
-                });
-                return err.Error.InvalidArgument;
-            }
-            if (storage_image_count > limits.max_per_stage_descriptor_storage_images) {
-                std.log.err("[Vulkan] DescriptorSetLayout exceeds device limits: {d} storage images > max {d}", .{
-                    storage_image_count,
-                    limits.max_per_stage_descriptor_storage_images,
-                });
-                return err.Error.InvalidArgument;
-            }
+    /// Refuse more descriptors of a kind than one stage may have.
+    fn checkLimits(bindings: []const DescriptorBinding, limits: types.PhysicalDeviceLimits) err.Error!void {
+        var storage_buffers: u32 = 0;
+        var uniform_buffers: u32 = 0;
+        var sampled_images: u32 = 0;
+        var storage_images: u32 = 0;
+        for (bindings) |binding| switch (binding.descriptor_type) {
+            .storage_buffer, .storage_buffer_dynamic => storage_buffers += binding.count,
+            .uniform_buffer, .uniform_buffer_dynamic => uniform_buffers += binding.count,
+            .sampled_image, .combined_image_sampler => sampled_images += binding.count,
+            .storage_image => storage_images += binding.count,
+            else => {},
+        };
+        for ([_]struct { []const u8, u32, u32 }{
+            .{ "storage buffers", storage_buffers, limits.max_per_stage_descriptor_storage_buffers },
+            .{ "uniform buffers", uniform_buffers, limits.max_per_stage_descriptor_uniform_buffers },
+            .{ "sampled images", sampled_images, limits.max_per_stage_descriptor_sampled_images },
+            .{ "storage images", storage_images, limits.max_per_stage_descriptor_storage_images },
+        }) |check| {
+            const name, const count, const max = check;
+            if (count <= max) continue;
+            std.log.err("[Vulkan] DescriptorSetLayout exceeds device limits: {d} {s} > max {d}", .{ count, name, max });
+            return err.Error.InvalidArgument;
         }
+    }
+
+    fn initWithFlags(ctx: *Context, bindings: []const DescriptorBinding, flags: u32) err.Error!Self {
+        if (builtin.mode == .Debug) try checkLimits(bindings, ctx.device_properties.limits);
 
         var vk_bindings = std.ArrayListUnmanaged(types.DescriptorSetLayoutBinding).empty;
         defer vk_bindings.deinit(ctx.allocator);
@@ -227,7 +223,11 @@ pub const DescriptorSetLayout = struct {
             }) catch return err.Error.OutOfHostMemory;
         }
 
+        const owned_bindings = ctx.allocator.dupe(DescriptorBinding, bindings) catch return err.Error.OutOfHostMemory;
+        errdefer ctx.allocator.free(owned_bindings);
+
         const create_info = types.DescriptorSetLayoutCreateInfo{
+            .flags = flags,
             .binding_count = @intCast(vk_bindings.items.len),
             .p_bindings = vk_bindings.items.ptr,
         };
@@ -240,13 +240,15 @@ pub const DescriptorSetLayout = struct {
             .handle = handle,
             .device = ctx.device,
             .dispatch = ctx.device_dispatch,
-            .bindings = bindings,
+            .bindings = owned_bindings,
+            .allocator = ctx.allocator,
         };
     }
 
     /// Destroy the layout
     pub fn deinit(self: *Self) void {
         self.dispatch.vkDestroyDescriptorSetLayout.?(self.device, self.handle, null);
+        if (self.allocator) |allocator| allocator.free(self.bindings);
         self.* = undefined;
     }
 };
@@ -424,10 +426,11 @@ pub const PipelineCache = struct {
         const data = allocator.alloc(u8, size) catch return err.Error.OutOfHostMemory;
         errdefer allocator.free(data);
 
+        // If the cache has grown since, the data is cut off but still valid.
         result = self.dispatch.vkGetPipelineCacheData.?(self.device, self.handle, &size, data.ptr);
-        if (result != .success) return err.fromVkResult(result);
-
-        return data;
+        if (result != .success and result != .incomplete) return err.fromVkResult(result);
+        if (size == data.len) return data;
+        return allocator.realloc(data, size) catch err.Error.OutOfHostMemory;
     }
 
     /// Save cache to file
@@ -435,14 +438,12 @@ pub const PipelineCache = struct {
         const data = try self.getData(allocator);
         defer allocator.free(data);
 
-        const file = std.Io.Dir.cwd().createFile(getIo(), path, .{}) catch return err.Error.Unknown;
-        defer file.close(getIo());
-
-        file.writeStreamingAll(getIo(), data) catch return err.Error.Unknown;
+        replaceFile(path, data) catch return err.Error.Unknown;
     }
 
     /// Merge another cache into this one
     pub fn merge(self: Self, other: Self) err.Error!void {
+        if (other.handle == self.handle) return err.Error.InvalidArgument;
         const result = self.dispatch.vkMergePipelineCaches.?(
             self.device,
             self.handle,
@@ -477,8 +478,8 @@ pub const PipelineCache = struct {
 /// });
 /// defer cache.deinit();
 ///
-/// // Use cache.getHandle() for pipeline creation
-/// var pipeline = try ComputePipeline.initWithCache(ctx, shader, "main", layout, null, cache.getHandle());
+/// var pipeline = try ComputePipeline.initWithCache(ctx, shader, "main", layout, null, cache.getInner().*);
+/// cache.recordPipelineCreated();
 /// ```
 pub const PersistentPipelineCache = struct {
     inner: PipelineCache,
@@ -591,6 +592,7 @@ pub const PersistentPipelineCache = struct {
                         std.log.debug("PipelineCache: could not delete invalid cache after load failure: {s}", .{@errorName(e)});
                     };
                 }
+                stats = .{};
                 break :blk try PipelineCache.init(ctx);
             };
         };
@@ -669,14 +671,7 @@ pub const PersistentPipelineCache = struct {
             }
         }
 
-        const file = std.Io.Dir.cwd().createFile(getIo(), self.config.cache_path, .{}) catch {
-            return err.Error.Unknown;
-        };
-        defer file.close(getIo());
-
-        file.writeStreamingAll(getIo(), data) catch {
-            return err.Error.Unknown;
-        };
+        replaceFile(self.config.cache_path, data) catch return err.Error.Unknown;
     }
 
     /// Get cache statistics
@@ -700,6 +695,17 @@ pub const PersistentPipelineCache = struct {
         self.inner.deinit();
     }
 };
+
+/// Give the file these contents as a whole. After a crash it has the old or the
+/// new ones; a cut-off cache could pass the check of its header.
+fn replaceFile(path: []const u8, data: []const u8) !void {
+    const io = getIo();
+    var file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, data);
+    try file.file.sync(io);
+    try file.replace(io);
+}
 
 /// Compute pipeline
 pub const ComputePipeline = struct {
@@ -727,27 +733,7 @@ pub const ComputePipeline = struct {
         defer __obs_span.end(null);
         errdefer observability.endVulkanSpan(__obs_span, false);
 
-        // Create pipeline layout
-        var push_range: types.PushConstantRange = undefined;
-        const push_range_ptr: ?[*]const types.PushConstantRange = if (push_constant_range) |pcr| blk: {
-            push_range = .{
-                .stage_flags = .{ .compute = true },
-                .offset = pcr.offset,
-                .size = pcr.size,
-            };
-            break :blk @ptrCast(&push_range);
-        } else null;
-
-        const layout_info = types.PipelineLayoutCreateInfo{
-            .set_layout_count = 1,
-            .p_set_layouts = @ptrCast(&descriptor_layout.handle),
-            .push_constant_range_count = if (push_constant_range != null) 1 else 0,
-            .p_push_constant_ranges = push_range_ptr,
-        };
-
-        var layout: types.PipelineLayout = undefined;
-        var result = ctx.device_dispatch.vkCreatePipelineLayout.?(ctx.device, &layout_info, null, &layout);
-        if (result != .success) return err.fromVkResult(result);
+        const layout = try createLayout(ctx, descriptor_layout, push_constant_range);
         errdefer ctx.device_dispatch.vkDestroyPipelineLayout.?(ctx.device, layout, null);
 
         // Create pipeline
@@ -757,21 +743,7 @@ pub const ComputePipeline = struct {
             .p_name = entry_point,
         };
 
-        const pipeline_info = types.ComputePipelineCreateInfo{
-            .stage = stage_info,
-            .layout = layout,
-        };
-
-        var pipeline: types.Pipeline = undefined;
-        result = ctx.device_dispatch.vkCreateComputePipelines.?(
-            ctx.device,
-            null,
-            1,
-            @ptrCast(&pipeline_info),
-            null,
-            @ptrCast(&pipeline),
-        );
-        if (result != .success) return err.fromVkResult(result);
+        const pipeline = try create(ctx, stage_info, layout, null);
 
         observability.endVulkanSpan(__obs_span, true);
         return Self{
@@ -794,27 +766,7 @@ pub const ComputePipeline = struct {
         push_constant_range: ?PushConstantRange,
         cache: PipelineCache,
     ) err.Error!Self {
-        // Create pipeline layout
-        var push_range: types.PushConstantRange = undefined;
-        const push_range_ptr: ?[*]const types.PushConstantRange = if (push_constant_range) |pcr| blk: {
-            push_range = .{
-                .stage_flags = .{ .compute = true },
-                .offset = pcr.offset,
-                .size = pcr.size,
-            };
-            break :blk @ptrCast(&push_range);
-        } else null;
-
-        const layout_info = types.PipelineLayoutCreateInfo{
-            .set_layout_count = 1,
-            .p_set_layouts = @ptrCast(&descriptor_layout.handle),
-            .push_constant_range_count = if (push_constant_range != null) 1 else 0,
-            .p_push_constant_ranges = push_range_ptr,
-        };
-
-        var layout: types.PipelineLayout = undefined;
-        var result = ctx.device_dispatch.vkCreatePipelineLayout.?(ctx.device, &layout_info, null, &layout);
-        if (result != .success) return err.fromVkResult(result);
+        const layout = try createLayout(ctx, descriptor_layout, push_constant_range);
         errdefer ctx.device_dispatch.vkDestroyPipelineLayout.?(ctx.device, layout, null);
 
         // Create pipeline with cache
@@ -824,21 +776,7 @@ pub const ComputePipeline = struct {
             .p_name = entry_point,
         };
 
-        const pipeline_info = types.ComputePipelineCreateInfo{
-            .stage = stage_info,
-            .layout = layout,
-        };
-
-        var pipeline: types.Pipeline = undefined;
-        result = ctx.device_dispatch.vkCreateComputePipelines.?(
-            ctx.device,
-            cache.handle, // Use pipeline cache
-            1,
-            @ptrCast(&pipeline_info),
-            null,
-            @ptrCast(&pipeline),
-        );
-        if (result != .success) return err.fromVkResult(result);
+        const pipeline = try create(ctx, stage_info, layout, cache.handle);
 
         return Self{
             .pipeline = pipeline,
@@ -891,51 +829,22 @@ pub const ComputePipeline = struct {
         push_constant_range: ?PushConstantRange,
         specialization: SpecializationConfig,
     ) err.Error!Self {
-        // Create pipeline layout
-        var push_range: types.PushConstantRange = undefined;
-        const push_range_ptr: ?[*]const types.PushConstantRange = if (push_constant_range) |pcr| blk: {
-            push_range = .{
-                .stage_flags = .{ .compute = true },
-                .offset = pcr.offset,
-                .size = pcr.size,
-            };
-            break :blk @ptrCast(&push_range);
-        } else null;
-
-        const layout_info = types.PipelineLayoutCreateInfo{
-            .set_layout_count = 1,
-            .p_set_layouts = @ptrCast(&descriptor_layout.handle),
-            .push_constant_range_count = if (push_constant_range != null) 1 else 0,
-            .p_push_constant_ranges = push_range_ptr,
-        };
-
-        var layout: types.PipelineLayout = undefined;
-        var result = ctx.device_dispatch.vkCreatePipelineLayout.?(ctx.device, &layout_info, null, &layout);
-        if (result != .success) return err.fromVkResult(result);
+        const layout = try createLayout(ctx, descriptor_layout, push_constant_range);
         errdefer ctx.device_dispatch.vkDestroyPipelineLayout.?(ctx.device, layout, null);
 
-        // Build specialization map entries (zero-initialized for safety)
-        var spec_entries: [32]types.SpecializationMapEntry = std.mem.zeroes([32]types.SpecializationMapEntry);
-        const entry_count = @min(specialization.entries.len, 32);
-
-        // Warn if specialization entries are being truncated
-        if (builtin.mode == .Debug and specialization.entries.len > 32) {
-            std.log.warn("[Vulkan] Specialization entries truncated: {d} entries provided, max is 32", .{
-                specialization.entries.len,
-            });
-        }
-
-        for (specialization.entries[0..entry_count], 0..) |entry, i| {
-            spec_entries[i] = .{
-                .constant_id = entry.id,
-                .offset = entry.offset,
-                .size = entry.size,
-            };
-        }
+        const spec_entries = ctx.allocator.alloc(types.SpecializationMapEntry, specialization.entries.len) catch {
+            return err.Error.OutOfHostMemory;
+        };
+        defer ctx.allocator.free(spec_entries);
+        for (specialization.entries, spec_entries) |entry, *spec_entry| spec_entry.* = .{
+            .constant_id = entry.id,
+            .offset = entry.offset,
+            .size = entry.size,
+        };
 
         const spec_info = types.SpecializationInfo{
-            .map_entry_count = @intCast(entry_count),
-            .p_map_entries = &spec_entries,
+            .map_entry_count = @intCast(spec_entries.len),
+            .p_map_entries = spec_entries.ptr,
             .data_size = specialization.data.len,
             .p_data = specialization.data.ptr,
         };
@@ -948,21 +857,7 @@ pub const ComputePipeline = struct {
             .p_specialization_info = &spec_info,
         };
 
-        const pipeline_info = types.ComputePipelineCreateInfo{
-            .stage = stage_info,
-            .layout = layout,
-        };
-
-        var pipeline: types.Pipeline = undefined;
-        result = ctx.device_dispatch.vkCreateComputePipelines.?(
-            ctx.device,
-            null,
-            1,
-            @ptrCast(&pipeline_info),
-            null,
-            @ptrCast(&pipeline),
-        );
-        if (result != .success) return err.fromVkResult(result);
+        const pipeline = try create(ctx, stage_info, layout, null);
 
         return Self{
             .pipeline = pipeline,
@@ -970,6 +865,37 @@ pub const ComputePipeline = struct {
             .device = ctx.device,
             .device_dispatch = ctx.device_dispatch,
         };
+    }
+
+    fn createLayout(ctx: *Context, sets: DescriptorSetLayout, push_constant_range: ?PushConstantRange) err.Error!types.PipelineLayout {
+        const push_range: ?types.PushConstantRange = if (push_constant_range) |range| .{
+            .stage_flags = .{ .compute = true },
+            .offset = range.offset,
+            .size = range.size,
+        } else null;
+        const layout_info = types.PipelineLayoutCreateInfo{
+            .set_layout_count = 1,
+            .p_set_layouts = @ptrCast(&sets.handle),
+            .push_constant_range_count = @intFromBool(push_range != null),
+            .p_push_constant_ranges = if (push_range) |*range| @ptrCast(range) else null,
+        };
+        var layout: types.PipelineLayout = undefined;
+        const result = ctx.device_dispatch.vkCreatePipelineLayout.?(ctx.device, &layout_info, null, &layout);
+        if (result != .success) return err.fromVkResult(result);
+        return layout;
+    }
+
+    fn create(
+        ctx: *Context,
+        stage: types.PipelineShaderStageCreateInfo,
+        layout: types.PipelineLayout,
+        cache: ?types.PipelineCache,
+    ) err.Error!types.Pipeline {
+        const info = types.ComputePipelineCreateInfo{ .stage = stage, .layout = layout };
+        var pipeline: types.Pipeline = undefined;
+        const result = ctx.device_dispatch.vkCreateComputePipelines.?(ctx.device, cache, 1, @ptrCast(&info), null, @ptrCast(&pipeline));
+        if (result != .success) return err.fromVkResult(result);
+        return pipeline;
     }
 
     /// Bind the pipeline to a command buffer
@@ -1269,252 +1195,6 @@ pub fn validateSpirvDetailed(spirv_code: []const u32) validation.SpirvInfo {
 }
 
 // =============================================================================
-// Hot-Reloadable Pipeline
-// =============================================================================
-
-/// Configuration for hot-reloadable pipelines
-pub const HotReloadConfig = struct {
-    /// Path to the SPIR-V shader file
-    shader_path: []const u8,
-    /// Shader entry point (typically "main")
-    entry_point: [*:0]const u8 = "main",
-    /// Poll interval for file changes (in nanoseconds)
-    poll_interval_ns: u64 = 500_000_000, // 500ms default
-    /// Whether to use content hash for change detection (slower but more reliable)
-    use_content_hash: bool = false,
-    /// Optional callback when shader is reloaded
-    on_reload: ?*const fn (success: bool, user_data: ?*anyopaque) void = null,
-    /// User data for callbacks
-    user_data: ?*anyopaque = null,
-};
-
-/// Hot-reloadable compute pipeline with automatic shader file watching
-///
-/// Wraps a ComputePipeline with automatic shader file watching and
-/// pipeline recreation when the shader source changes.
-///
-/// ## Example
-/// ```zig
-/// var hot_pipeline = try HotReloadablePipeline.init(&ctx, layout, push_range, .{
-///     .shader_path = "shaders/compute.spv",
-///     .entry_point = "main",
-/// });
-/// defer hot_pipeline.deinit();
-///
-/// // In main loop
-/// try hot_pipeline.poll(); // Check for shader changes
-/// hot_pipeline.bind(cmd);  // Bind current pipeline
-/// ```
-pub const HotReloadablePipeline = struct {
-    ctx: *Context,
-    allocator: std.mem.Allocator,
-
-    /// Current active pipeline
-    pipeline: ComputePipeline,
-    /// Pending pipeline (being compiled)
-    pending_pipeline: ?ComputePipeline = null,
-
-    /// Shader watcher for file monitoring
-    watcher: hot_reload.ShaderWatcher,
-
-    /// Configuration
-    config: HotReloadConfig,
-
-    /// Descriptor layout (needed for recreation)
-    descriptor_layout: DescriptorSetLayout,
-    /// Push constant range (needed for recreation)
-    push_constant_range: ?PushConstantRange,
-
-    /// Statistics
-    reload_count: u32 = 0,
-    last_reload_time_ns: i128 = 0,
-    last_reload_success: bool = true,
-
-    const Self = @This();
-
-    /// Initialize a hot-reloadable pipeline
-    pub fn init(
-        ctx: *Context,
-        allocator: std.mem.Allocator,
-        descriptor_layout: DescriptorSetLayout,
-        push_constant_range: ?PushConstantRange,
-        config: HotReloadConfig,
-    ) !Self {
-        // Load initial shader
-        const shader = try ShaderModule.initFromFile(ctx, config.shader_path);
-        errdefer shader.deinit();
-
-        // Create initial pipeline
-        const pipeline = try ComputePipeline.init(
-            ctx,
-            shader,
-            config.entry_point,
-            descriptor_layout,
-            push_constant_range,
-        );
-        errdefer pipeline.deinit();
-
-        // Destroy shader module (pipeline has compiled it)
-        var shader_mut = shader;
-        shader_mut.deinit();
-
-        // Set up file watcher
-        var watcher = hot_reload.ShaderWatcher.init(allocator);
-        errdefer watcher.deinit();
-
-        watcher.poll_interval_ns = config.poll_interval_ns;
-
-        // Watch the shader file
-        try watcher.watch(config.shader_path, .{
-            .use_content_hash = config.use_content_hash,
-        });
-
-        return Self{
-            .ctx = ctx,
-            .allocator = allocator,
-            .pipeline = pipeline,
-            .watcher = watcher,
-            .config = config,
-            .descriptor_layout = descriptor_layout,
-            .push_constant_range = push_constant_range,
-        };
-    }
-
-    /// Poll for shader file changes and reload if needed
-    /// Returns the number of successful reloads (0 or 1)
-    pub fn poll(self: *Self) !u32 {
-        const changes = try self.watcher.poll();
-        if (changes == 0) return 0;
-
-        // File changed - attempt to reload
-        return self.reload();
-    }
-
-    /// Force reload the shader (useful for testing or manual triggers)
-    pub fn reload(self: *Self) u32 {
-        const start_time = nanoTimestamp();
-
-        // Try to load and compile new shader
-        const new_shader = ShaderModule.initFromFile(self.ctx, self.config.shader_path) catch |e| {
-            std.log.warn("[HotReload] Failed to load shader: {}", .{e});
-            self.notifyReload(false);
-            return 0;
-        };
-
-        const new_pipeline = ComputePipeline.init(
-            self.ctx,
-            new_shader,
-            self.config.entry_point,
-            self.descriptor_layout,
-            self.push_constant_range,
-        ) catch |e| {
-            var shader_mut = new_shader;
-            shader_mut.deinit();
-            std.log.warn("[HotReload] Failed to create pipeline: {}", .{e});
-            self.notifyReload(false);
-            return 0;
-        };
-
-        // Clean up shader module
-        var shader_mut = new_shader;
-        shader_mut.deinit();
-
-        // Wait for GPU to finish using old pipeline
-        const wait_result = self.ctx.device_dispatch.vkDeviceWaitIdle.?(self.ctx.device);
-        if (wait_result != .success) {
-            std.log.warn("[HotReload] vkDeviceWaitIdle failed: {s} - proceeding with pipeline swap", .{@tagName(wait_result)});
-        }
-
-        // Swap pipelines
-        var old_pipeline = self.pipeline;
-        self.pipeline = new_pipeline;
-        old_pipeline.deinit();
-
-        // Update stats
-        self.reload_count += 1;
-        self.last_reload_time_ns = start_time;
-        self.last_reload_success = true;
-
-        std.log.info("[HotReload] Shader reloaded successfully (reload #{d})", .{self.reload_count});
-        self.notifyReload(true);
-
-        return 1;
-    }
-
-    fn notifyReload(self: *Self, success: bool) void {
-        self.last_reload_success = success;
-        if (self.config.on_reload) |callback| {
-            callback(success, self.config.user_data);
-        }
-    }
-
-    /// Bind the current pipeline to a command buffer
-    pub fn bind(self: Self, cmd: types.CommandBuffer) void {
-        self.pipeline.bind(cmd);
-    }
-
-    /// Bind with descriptor set
-    pub fn bindWithDescriptors(self: Self, cmd: types.CommandBuffer, set: types.DescriptorSet) void {
-        self.pipeline.bindWithDescriptors(cmd, set);
-    }
-
-    /// Push constants
-    pub fn pushConstants(self: Self, cmd: types.CommandBuffer, comptime T: type, data: *const T) void {
-        self.pipeline.pushConstants(cmd, T, data);
-    }
-
-    /// Dispatch
-    pub fn dispatch(self: Self, cmd: types.CommandBuffer, x: u32, y: u32, z: u32) void {
-        self.pipeline.dispatch(cmd, x, y, z);
-    }
-
-    /// Get the raw pipeline handle (for advanced use)
-    pub fn getHandle(self: Self) types.Pipeline {
-        return self.pipeline.pipeline;
-    }
-
-    /// Get the pipeline layout
-    pub fn getLayout(self: Self) types.PipelineLayout {
-        return self.pipeline.layout;
-    }
-
-    /// Pause file watching
-    pub fn pauseWatching(self: *Self) void {
-        self.watcher.paused = true;
-    }
-
-    /// Resume file watching
-    pub fn resumeWatching(self: *Self) void {
-        self.watcher.paused = false;
-    }
-
-    /// Check if watching is paused
-    pub fn isWatchingPaused(self: Self) bool {
-        return self.watcher.paused;
-    }
-
-    /// Get reload statistics
-    pub fn getStats(self: Self) struct {
-        reload_count: u32,
-        last_reload_success: bool,
-        files_watched: usize,
-    } {
-        return .{
-            .reload_count = self.reload_count,
-            .last_reload_success = self.last_reload_success,
-            .files_watched = self.watcher.entries.items.len,
-        };
-    }
-
-    /// Clean up
-    pub fn deinit(self: *Self) void {
-        self.watcher.deinit();
-        self.pipeline.deinit();
-        self.* = undefined;
-    }
-};
-
-// =============================================================================
 // Tests
 // =============================================================================
 
@@ -1546,4 +1226,30 @@ test "DescriptorBinding defaults" {
         .descriptor_type = .storage_buffer,
     };
     try std.testing.expectEqual(@as(u32, 1), binding.count);
+}
+
+test "ENG-8108 descriptor set layout does not keep the caller's bindings slice" {
+    const fake = @import("../testing/fake_driver.zig");
+    fake.reset(.{});
+    var ctx: Context = undefined;
+    ctx.allocator = std.testing.allocator;
+    ctx.device = fake.fakeHandle(types.Device, 0x4000);
+    ctx.device_dispatch = fake.descriptorDispatch();
+    ctx.device_properties = std.mem.zeroes(types.PhysicalDeviceProperties);
+    ctx.device_properties.limits.max_per_stage_descriptor_storage_buffers = 16;
+
+    var bindings = [_]DescriptorBinding{
+        .{ .binding = 0, .descriptor_type = .storage_buffer },
+        .{ .binding = 1, .descriptor_type = .storage_buffer },
+    };
+    var layout = try DescriptorSetLayout.init(&ctx, &bindings);
+    defer layout.deinit();
+
+    // Stands in for the caller's stack frame being reused.
+    @memset(&bindings, .{ .binding = 99, .descriptor_type = .uniform_buffer });
+    try std.testing.expectEqual(@as(usize, 2), layout.bindings.len);
+    for (layout.bindings, 0..) |binding, i| {
+        try std.testing.expectEqual(@as(u32, @intCast(i)), binding.binding);
+        try std.testing.expectEqual(types.DescriptorType.storage_buffer, binding.descriptor_type);
+    }
 }

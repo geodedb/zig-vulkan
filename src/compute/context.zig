@@ -37,6 +37,9 @@ const types = @import("../vk/types.zig");
 const loader = @import("../vk/loader.zig");
 const err = @import("../vk/error.zig");
 const mem_alloc = @import("../util/allocator.zig");
+const vk_instance = @import("instance.zig");
+const device_features = @import("device_features.zig");
+pub const DeviceFeatures = device_features.DeviceFeatures;
 const observability = @import("observability");
 
 /// Debug statistics collected during context lifetime
@@ -110,6 +113,8 @@ pub const Options = struct {
     enable_timestamps: bool = false,
     /// Minimum Vulkan API version required
     min_api_version: u32 = types.API_VERSION_1_0,
+    /// Device features to enable beyond those that every device has
+    features: DeviceFeatures = .{},
     /// Custom log function (defaults to std.log)
     log_fn: ?LogFn = null,
     /// Debug severity filter (only used when enable_debug_utils is true)
@@ -228,7 +233,14 @@ pub const Context = struct {
     compute_queue: types.Queue,
     compute_queue_family: u32,
 
-    // Optional transfer queue (if available on separate queue family)
+    /// The Vulkan version that the instance was created for. Functions of a
+    /// later version must not be used, even on a device that has them; see
+    /// `supportsApiVersion`.
+    api_version: u32 = types.API_VERSION_1_0,
+
+    // Queues of further families, with `Options.features.dedicated_queues` on
+    // a device that has such families
+    async_compute_queue_family: ?u32 = null,
     transfer_queue: ?types.Queue = null,
     transfer_queue_family: ?u32 = null,
     has_async_transfer: bool = false,
@@ -286,6 +298,11 @@ pub const Context = struct {
     };
 
     /// Probe the system for Vulkan availability without creating a context
+    ///
+    /// Each call loads the drivers and unloads them again unless the process has
+    /// a context. The driver of NVIDIA cannot be loaded again after about 18
+    /// times, and its devices are then missing without an error. Keep a context
+    /// open to call this often.
     pub fn probe(allocator: std.mem.Allocator) ProbeResult {
         var result = ProbeResult{};
 
@@ -298,7 +315,12 @@ pub const Context = struct {
             return result;
         };
         defer base.close();
-        result.loader_present = true;
+        return probeWithLoader(allocator, base);
+    }
+
+    /// `probe` with an already loaded library, so tests can supply a fake one.
+    fn probeWithLoader(allocator: std.mem.Allocator, base: loader.BaseLoader) ProbeResult {
+        var result = ProbeResult{ .loader_present = true };
 
         // Load global functions
         const global = loader.GlobalDispatch.load(base) catch |e| {
@@ -316,29 +338,12 @@ pub const Context = struct {
         const app_info = types.ApplicationInfo{
             .api_version = types.API_VERSION_1_0,
         };
-        const instance_info = types.InstanceCreateInfo{
-            .p_application_info = &app_info,
-        };
-
-        const instance = global.createInstance(&instance_info) catch |e| {
+        const created = vk_instance.create(allocator, base, global, .{ .app_info = &app_info }) catch |e| {
             result.probe_error = e;
             return result;
         };
-
-        // Load instance dispatch
-        const inst_dispatch = loader.InstanceDispatch.load(base, instance) catch |e| {
-            result.probe_error = switch (e) {
-                error.FunctionNotFound => err.Error.FunctionNotFound,
-                else => err.Error.Unknown,
-            };
-            // Destroy instance using manually loaded vkDestroyInstance
-            const PfnDestroyInstance = *const fn (types.Instance, ?*const anyopaque) callconv(.c) void;
-            if (base.getInstanceProcAddr(instance, "vkDestroyInstance")) |proc| {
-                const destroy: PfnDestroyInstance = @ptrCast(proc);
-                destroy(instance, null);
-            }
-            return result;
-        };
+        const instance = created.handle;
+        const inst_dispatch = created.dispatch;
         defer inst_dispatch.destroyInstance(instance);
 
         // Enumerate physical devices
@@ -358,9 +363,12 @@ pub const Context = struct {
 
         for (devices, 0..) |phys_dev, i| {
             const props = inst_dispatch.getPhysicalDeviceProperties(phys_dev);
-            const queue_families = inst_dispatch.getPhysicalDeviceQueueFamilyProperties(phys_dev, allocator) catch {
-                device_infos[i] = std.mem.zeroes(DeviceInfo);
-                continue;
+            const queue_families = inst_dispatch.getPhysicalDeviceQueueFamilyProperties(phys_dev, allocator) catch |e| {
+                // An entry without its queue families would look like a device
+                // that cannot compute.
+                allocator.free(device_infos);
+                result.probe_error = e;
+                return result;
             };
             defer allocator.free(queue_families);
 
@@ -445,13 +453,19 @@ pub const Context = struct {
         // Load Vulkan library
         var base = loader.BaseLoader.load() catch return err.Error.VulkanUnavailable;
         errdefer base.close();
+        return initWithLoader(allocator, options, base);
+    }
 
+    /// `init` with an already loaded library, so tests can supply a fake one.
+    /// On error the caller still owns `base`.
+    fn initWithLoader(allocator: std.mem.Allocator, options: Options, base: loader.BaseLoader) err.Error!Self {
         // Load global dispatch
         const global = loader.GlobalDispatch.load(base) catch return err.Error.FunctionNotFound;
 
         // Check instance version
         const inst_version = global.enumerateInstanceVersion() orelse types.API_VERSION_1_0;
-        if (inst_version < options.min_api_version) {
+        const wanted_version = @max(options.min_api_version, options.features.apiVersion());
+        if (inst_version < wanted_version) {
             return err.Error.IncompatibleDriver;
         }
 
@@ -475,21 +489,16 @@ pub const Context = struct {
             .application_version = options.app_version,
             .p_engine_name = "zig-vulkan-compute",
             .engine_version = types.makeApiVersion(0, 0, 1, 0),
-            .api_version = options.min_api_version,
+            .api_version = wanted_version,
         };
 
-        const instance_info = types.InstanceCreateInfo{
-            .p_application_info = &app_info,
-            .enabled_layer_count = @intCast(layers.items.len),
-            .pp_enabled_layer_names = if (layers.items.len > 0) layers.items.ptr else null,
-            .enabled_extension_count = @intCast(extensions.items.len),
-            .pp_enabled_extension_names = if (extensions.items.len > 0) extensions.items.ptr else null,
-        };
-
-        const instance = try global.createInstance(&instance_info);
-
-        // Load instance dispatch
-        const inst_dispatch = loader.InstanceDispatch.load(base, instance) catch return err.Error.FunctionNotFound;
+        const created = try vk_instance.create(allocator, base, global, .{
+            .app_info = &app_info,
+            .layers = layers.items,
+            .extensions = extensions.items,
+        });
+        const instance = created.handle;
+        const inst_dispatch = created.dispatch;
         errdefer inst_dispatch.destroyInstance(instance);
 
         // Set up debug messenger if requested
@@ -516,6 +525,7 @@ pub const Context = struct {
             };
             debug_messenger = inst_dispatch.createDebugUtilsMessengerEXT(instance, &debug_info) catch null;
         }
+        errdefer if (debug_messenger) |messenger| inst_dispatch.destroyDebugUtilsMessengerEXT(instance, messenger);
 
         // Enumerate and select physical device
         const devices = try inst_dispatch.enumeratePhysicalDevices(instance, allocator);
@@ -587,27 +597,26 @@ pub const Context = struct {
         }
 
         // Create logical device
-        const queue_priorities = [_]f32{1.0};
-        const queue_create_info = types.DeviceQueueCreateInfo{
-            .queue_family_index = selected_queue_family,
-            .queue_count = 1,
-            .p_queue_priorities = &queue_priorities,
-        };
-
-        const device_info = types.DeviceCreateInfo{
-            .queue_create_info_count = 1,
-            .p_queue_create_infos = @ptrCast(&queue_create_info),
-        };
-
-        const device = try inst_dispatch.createDevice(physical_device, &device_info);
-
-        // Load device dispatch
-        const dev_dispatch = loader.DeviceDispatch.load(inst_dispatch, device) catch return err.Error.FunctionNotFound;
+        const created_device = try device_features.createDevice(allocator, base, created, .{
+            .physical_device = physical_device,
+            .compute_family = selected_queue_family,
+            .api_version = wanted_version,
+            .features = options.features,
+        });
+        const device = created_device.device.handle;
+        const dev_dispatch = created_device.device.dispatch;
         errdefer dev_dispatch.vkDestroyDevice.?(device, null);
 
         // Get compute queue
         var compute_queue: types.Queue = undefined;
         dev_dispatch.vkGetDeviceQueue.?(device, selected_queue_family, 0, &compute_queue);
+        const extra = created_device.families;
+        var transfer_queue: ?types.Queue = null;
+        if (extra.transfer) |family| {
+            var queue: types.Queue = undefined;
+            dev_dispatch.vkGetDeviceQueue.?(device, family, 0, &queue);
+            transfer_queue = queue;
+        }
 
         // Create command pool
         const pool_info = types.CommandPoolCreateInfo{
@@ -636,6 +645,11 @@ pub const Context = struct {
             .device = device,
             .compute_queue = compute_queue,
             .compute_queue_family = selected_queue_family,
+            .api_version = wanted_version,
+            .async_compute_queue_family = extra.async_compute,
+            .transfer_queue = transfer_queue,
+            .transfer_queue_family = extra.transfer,
+            .has_async_transfer = extra.transfer != null,
             .device_properties = device_properties,
             .memory_properties = memory_properties,
             .command_pool = command_pool,
@@ -707,6 +721,12 @@ pub const Context = struct {
     /// Get cached physical device properties
     pub fn getPhysicalDeviceProperties(self: Self) types.PhysicalDeviceProperties {
         return self.device_properties;
+    }
+
+    /// Whether functions of this Vulkan version may be used: both the version
+    /// that the context asked for and that of the device must reach it.
+    pub fn supportsApiVersion(self: Self, version: u32) bool {
+        return @min(self.api_version, self.device_properties.api_version) >= version;
     }
 
     /// Get timestamp period in nanoseconds per tick
@@ -876,4 +896,70 @@ test "Options defaults" {
     try std.testing.expect(!opts.enable_validation);
     try std.testing.expect(opts.prefer_discrete);
     try std.testing.expectEqual(opts.device_index, null);
+}
+
+const fake = @import("../testing/fake_driver.zig");
+
+test "ENG-8108 probe reports an allocation failure in the queue family query" {
+    // Fail each allocation in turn: a probe either reports the failure or
+    // describes every device.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        fake.reset(.{ .device_count = 2 });
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var result = Context.probeWithLoader(failing.allocator(), fake.baseLoader());
+        defer result.deinit(failing.allocator());
+        try std.testing.expectEqual(@as(i32, 0), fake.state.instances_live);
+
+        if (failing.has_induced_failure) {
+            try std.testing.expectEqual(@as(?err.Error, err.Error.OutOfHostMemory), result.probe_error);
+            try std.testing.expect(!result.isAvailable());
+            continue;
+        }
+        try std.testing.expect(result.isAvailable());
+        try std.testing.expectEqual(@as(usize, 2), result.devices.len);
+        for (result.devices) |device| try std.testing.expect(device.has_compute_queue);
+        break;
+    }
+    try std.testing.expect(fail_index >= 4);
+}
+
+test "ENG-8108 context init destroys the instance when a function is missing" {
+    fake.reset(.{ .missing = "vkGetDeviceProcAddr" });
+    try std.testing.expectError(err.Error.FunctionNotFound, Context.initWithLoader(std.testing.allocator, .{}, fake.baseLoader()));
+    try std.testing.expectEqual(@as(u32, 1), fake.state.instances_created);
+    try std.testing.expectEqual(@as(i32, 0), fake.state.instances_live);
+}
+
+fn initAndDestroyFakeContext() !void {
+    const ctx = try Context.initWithLoader(std.testing.allocator, .{}, fake.baseLoader());
+    // Not `deinit`, which would close the fake library handle.
+    ctx.device_dispatch.vkDestroyDevice.?(ctx.device, null);
+    ctx.instance_dispatch.destroyInstance(ctx.instance);
+}
+
+test "ENG-8108 portability subset is enabled exactly where the device offers it" {
+    fake.reset(.{ .device_extensions = &.{ "VK_KHR_swapchain", "VK_KHR_portability_subset" } });
+    try initAndDestroyFakeContext();
+    try std.testing.expect(fake.state.enabled_device_extensions.contains("VK_KHR_portability_subset"));
+    try std.testing.expectEqual(@as(usize, 1), fake.state.enabled_device_extensions.count);
+
+    fake.reset(.{ .device_extensions = &.{"VK_KHR_swapchain"} });
+    try initAndDestroyFakeContext();
+    try std.testing.expectEqual(@as(usize, 0), fake.state.enabled_device_extensions.count);
+}
+
+test "ENG-8108 context init destroys the debug messenger when a later step fails" {
+    const cases = [_]struct { state: fake.State, expected: err.Error }{
+        .{ .state = .{ .device_count = 0 }, .expected = err.Error.NoDevices },
+        .{ .state = .{ .command_pool_result = .error_out_of_device_memory }, .expected = err.Error.OutOfDeviceMemory },
+    };
+    for (cases) |case| {
+        fake.reset(case.state);
+        try std.testing.expectError(case.expected, Context.initWithLoader(std.testing.allocator, .{ .enable_debug_utils = true }, fake.baseLoader()));
+        try std.testing.expectEqual(@as(u32, 1), fake.state.messengers_created);
+        try std.testing.expectEqual(@as(i32, 0), fake.state.messengers_live);
+        try std.testing.expectEqual(@as(i32, 0), fake.state.devices_live);
+        try std.testing.expectEqual(@as(i32, 0), fake.state.instances_live);
+    }
 }

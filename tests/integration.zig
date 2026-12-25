@@ -20,6 +20,11 @@ fn getIo() std.Io {
 const skip_message = "Vulkan not available - skipping integration test";
 
 // Test that probing works without errors
+test "all devices stay available" {
+    try @import("keep_drivers.zig").keep();
+    for (0..20) |_| try @import("keep_drivers.zig").keep();
+}
+
 test "probe system for Vulkan availability" {
     var result = vulkan.probe(std.testing.allocator);
     defer result.deinit(std.testing.allocator);
@@ -1124,43 +1129,20 @@ test "timeline semaphore" {
         return;
     }
 
-    var ctx = vulkan.Context.init(std.testing.allocator, .{}) catch |e| {
-        if (e == vulkan.Error.NoDevices or e == vulkan.Error.NoComputeQueue) {
-            return;
-        }
-        return e;
+    var ctx = vulkan.Context.init(std.testing.allocator, .{
+        .features = .{ .timeline_semaphore = true },
+    }) catch |e| switch (e) {
+        error.NoDevices, error.NoComputeQueue, error.FeatureNotPresent, error.IncompatibleDriver => return,
+        else => return e,
     };
     defer ctx.deinit();
 
-    // Try to create timeline semaphore (may fail if extension not supported)
-    var timeline = vulkan.TimelineSemaphore.init(&ctx, 0) catch {
-        std.debug.print("\nTimeline semaphores not supported - skipping\n", .{});
-        return;
-    };
+    var timeline = try vulkan.TimelineSemaphore.init(&ctx, 0);
     defer timeline.deinit();
-
-    // Check initial value
-    const value = timeline.getValue() catch {
-        std.debug.print("\nFailed to get timeline value\n", .{});
-        return;
-    };
-    try std.testing.expect(value == 0);
-
-    // Signal to a new value
-    timeline.signal(1) catch {
-        std.debug.print("\nFailed to signal timeline\n", .{});
-        return;
-    };
-
-    // Wait for the value
-    const completed = timeline.wait(1, 1_000_000_000) catch {
-        std.debug.print("\nTimeline wait failed\n", .{});
-        return;
-    };
-    _ = completed; // Wait completed or timed out
-
-    const new_value = timeline.getValue() catch 0;
-    try std.testing.expect(new_value >= 1);
+    try std.testing.expectEqual(0, try timeline.getValue());
+    try timeline.signal(1);
+    try std.testing.expect(try timeline.wait(1, 1_000_000_000));
+    try std.testing.expectEqual(1, try timeline.getValue());
 
     std.debug.print("\nTimeline semaphore test passed\n", .{});
 }
@@ -1407,11 +1389,54 @@ test "pooled allocator - basic allocation" {
     );
     defer pool.deinit();
 
-    // Pooled allocator initialized successfully
+    // Write to and read from suballocated buffers of every host usage.
+    var readback = try vulkan.PooledBuffer.init(&pool, &ctx, 1024, .readback);
+    defer readback.deinit(&pool);
+    var staging = try vulkan.PooledBuffer.init(&pool, &ctx, 1024, .staging);
+    defer staging.deinit(&pool);
+    const written = [_]u32{ 1, 2, 3, 4 };
+    try staging.writeSlice(u32, &written);
+    var seen: [4]u32 = undefined;
+    try staging.readSlice(u32, &seen);
+    try std.testing.expectEqualSlices(u32, &written, &seen);
+    try readback.readSlice(u32, &seen);
+
     const stats = pool.getStats();
     std.debug.print("\nPooled allocator test passed (total allocations: {})\n", .{
         stats.total_allocations,
     });
+}
+
+test "usage pools - allocate from every pool" {
+    if (!vulkan.isAvailable()) {
+        std.debug.print("\n{s}\n", .{skip_message});
+        return;
+    }
+
+    var ctx = vulkan.Context.init(std.testing.allocator, .{}) catch |e| {
+        if (e == vulkan.Error.NoDevices or e == vulkan.Error.NoComputeQueue) {
+            return;
+        }
+        return e;
+    };
+    defer ctx.deinit();
+
+    var manager = vulkan.PoolManager.init(std.testing.allocator, &ctx);
+    defer manager.deinit();
+    manager.default_streaming_size = 64 * 1024;
+    manager.default_scratch_size = 64 * 1024;
+    manager.default_staging_size = 64 * 1024;
+
+    const streaming = try (try manager.getStreamingPool()).allocate(1000);
+    const staging = try (try manager.getStagingPool()).allocate(1000);
+    const scratch = try (try manager.getScratchPool()).allocate(1000, 256);
+    const index = try manager.createBlockPool(256, 4, .{ .storage_buffer = true }, true);
+    const block = try manager.getBlockPool(index).?.allocate();
+    for ([_]?*anyopaque{ streaming.mapped_ptr, staging.mapped_ptr, scratch.ptr, block.ptr }) |ptr| {
+        const bytes: [*]volatile u8 = @ptrCast(ptr.?);
+        bytes[0] = 0xa5;
+        try std.testing.expectEqual(@as(u8, 0xa5), bytes[0]);
+    }
 }
 
 // =============================================================================
@@ -1423,7 +1448,8 @@ test "GLSL compiler detection" {
     const available = vulkan.glsl.isCompilerAvailable();
     std.debug.print("\nGLSL compiler available: {}\n", .{available});
 
-    const info = vulkan.glsl.detectCompilers(std.testing.allocator);
+    var info = vulkan.glsl.detectCompilers(std.testing.allocator);
+    defer info.deinit(std.testing.allocator);
     std.debug.print("  GLSL: {s}\n", .{if (info.glsl_available) "yes" else "no"});
     if (info.glsl_backend) |backend| {
         std.debug.print("  Backend: {s}\n", .{backend.executable()});
@@ -1434,7 +1460,8 @@ test "HLSL (DXC) compiler detection" {
     const available = vulkan.glsl.isHlslCompilerAvailable();
     std.debug.print("\nHLSL (DXC) compiler available: {}\n", .{available});
 
-    const info = vulkan.glsl.detectCompilers(std.testing.allocator);
+    var info = vulkan.glsl.detectCompilers(std.testing.allocator);
+    defer info.deinit(std.testing.allocator);
     std.debug.print("  DXC: {s}\n", .{if (info.hlsl_available) "yes" else "no"});
     if (info.max_shader_model) |sm| {
         std.debug.print("  Max Shader Model: {s}\n", .{sm.toString()});
@@ -1442,7 +1469,8 @@ test "HLSL (DXC) compiler detection" {
 }
 
 test "unified compiler detection" {
-    const info = vulkan.glsl.detectCompilers(std.testing.allocator);
+    var info = vulkan.glsl.detectCompilers(std.testing.allocator);
+    defer info.deinit(std.testing.allocator);
     std.debug.print("\nCompiler Detection Results:\n", .{});
     std.debug.print("  GLSL available: {}\n", .{info.glsl_available});
     std.debug.print("  HLSL available: {}\n", .{info.hlsl_available});
@@ -1500,10 +1528,6 @@ test "compute graph - basic structure" {
 
     // Compile the graph
     graph.compile() catch |e| {
-        if (e == error.CyclicDependency) {
-            std.debug.print("\nCompute graph basic: skipping (implicit dep cycle from graph API change)\n", .{});
-            return;
-        }
         return e;
     };
 
@@ -1927,7 +1951,10 @@ test "query extension capabilities" {
         return;
     }
 
-    var ctx = vulkan.Context.init(std.testing.allocator, .{}) catch |e| {
+    var ctx = vulkan.Context.init(std.testing.allocator, .{
+        // Subgroup properties are part of Vulkan 1.1.
+        .min_api_version = vulkan.vk.API_VERSION_1_1,
+    }) catch |e| {
         if (e == vulkan.Error.NoDevices or e == vulkan.Error.NoComputeQueue) {
             std.debug.print("\nNo compute-capable devices found - skipping\n", .{});
             return;

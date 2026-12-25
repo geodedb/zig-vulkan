@@ -3,339 +3,205 @@
 
 //! Async Compute Coordination
 //!
-//! Higher-level primitives for overlapping compute and transfer operations
-//! with automatic synchronization and resource tracking.
+//! Records transfers and dispatches frame by frame, several frames in flight,
+//! and places every barrier, semaphore and queue ownership transfer itself.
 //!
-//! ## Features
-//!
-//! - Automatic barrier insertion between dependent operations
-//! - Overlapping compute/transfer on separate queues
-//! - Timeline semaphore coordination
-//! - Double/triple buffering support
-//! - Streaming compute patterns
+//! With `Options.features` `.dedicated_queues` and `.timeline_semaphore`,
+//! transfers run on the transfer queue and overlap with compute work that does
+//! not use the same buffers. Without them everything runs on the compute queue.
 //!
 //! ## Example
 //!
 //! ```zig
-//! const vulkan = @import("vulkan");
-//!
-//! // Create an async compute coordinator
-//! var coordinator = try vulkan.AsyncCoordinator.init(&ctx, allocator, .{
-//!     .frame_count = 2,  // Double buffering
+//! var ctx = try vulkan.Context.init(allocator, .{
+//!     .features = .{ .dedicated_queues = true, .timeline_semaphore = true },
 //! });
+//! var coordinator = try vulkan.AsyncCoordinator.init(&ctx, allocator, .{ .frame_count = 2 });
 //! defer coordinator.deinit();
 //!
-//! // Submit overlapping work
-//! coordinator.beginFrame();
-//!
-//! // Upload data (transfer queue)
-//! coordinator.scheduleTransfer(staging_buf, gpu_buf, .upload);
-//!
-//! // Compute work (compute queue, waits on transfer)
-//! coordinator.scheduleCompute(pipeline, descriptor_set, workgroups);
-//!
-//! // Download results (transfer queue, waits on compute)
-//! coordinator.scheduleTransfer(gpu_buf, readback_buf, .download);
-//!
-//! coordinator.endFrame();
+//! try coordinator.beginFrame();
+//! try coordinator.scheduleTransfer(&staging, &gpu, .upload);
+//! try coordinator.scheduleCompute(.{
+//!     .pipeline = pipeline.pipeline,
+//!     .layout = pipeline.layout,
+//!     .descriptor_sets = &.{set},
+//!     .workgroups = .{ 16, 1, 1 },
+//!     .writes = &.{.write(gpu.handle)}, // required: this is how it finds the dependencies
+//! });
+//! try coordinator.scheduleTransfer(&gpu, &readback, .download);
+//! try coordinator.endFrame();
+//! try coordinator.waitAll();
 //! ```
 
 const std = @import("std");
 const types = @import("../vk/types.zig");
-const loader = @import("../vk/loader.zig");
 const err = @import("../vk/error.zig");
 const Context = @import("context.zig").Context;
 const command = @import("command.zig");
 const queue_mod = @import("queue.zig");
+const batch = @import("../command/batch.zig");
+const access_state = @import("access_state.zig");
 const Buffer = @import("buffer.zig").Buffer;
 
 /// Async coordinator options
 pub const CoordinatorOptions = struct {
     /// Number of frames for buffering (2 = double, 3 = triple)
     frame_count: u32 = 2,
-    /// Use timeline semaphores for coordination (if available)
+    /// Use timeline semaphores if the context has them enabled
     use_timeline_semaphores: bool = true,
-    /// Maximum pending operations per frame
-    max_pending_ops: u32 = 64,
-    /// Prefer async transfer queue
+    /// Use the transfer queue if the context has one. Needs timeline semaphores.
     prefer_async_transfer: bool = true,
 };
 
-/// Operation type for scheduling
+/// The direction of a transfer
 pub const OperationType = enum {
     /// Data upload (CPU -> GPU)
     upload,
-    /// Data download (GPU -> CPU)
+    /// Data download (GPU -> CPU). The host may read the destination once the
+    /// frame has completed.
     download,
     /// GPU-to-GPU copy
     copy,
-    /// Compute dispatch
-    compute,
-    /// Memory barrier
-    barrier,
 };
 
-/// Resource state for tracking
-pub const ResourceState = enum {
-    undefined,
-    transfer_src,
-    transfer_dst,
-    compute_read,
-    compute_write,
-    compute_read_write,
-    host_read,
-    host_write,
+/// A point in the submitted work, from `AsyncCoordinator.mark`
+pub const Marker = struct {
+    frame: u64,
+    values: [2]u64,
 };
 
-/// Pending operation
-pub const PendingOperation = struct {
-    op_type: OperationType,
-    /// Timeline value this operation produces
-    signal_value: u64 = 0,
-    /// Timeline values this operation waits on
-    wait_values: [4]u64 = .{ 0, 0, 0, 0 },
-    wait_count: u32 = 0,
-    /// Resources involved
-    src_buffer: ?*const Buffer = null,
-    dst_buffer: ?*const Buffer = null,
-    /// Size and offset for transfers
-    size: u64 = 0,
-    offset: u64 = 0,
-    /// Workgroup counts for compute
-    workgroups: [3]u32 = .{ 1, 1, 1 },
+/// One of the queues that the coordinator uses
+pub const Lane = enum { compute, transfer };
+
+/// What the coordinator knows about a buffer
+const Tracked = struct {
+    owner: Lane,
+    state: access_state.AccessState = .{},
+    /// Timeline value of the owner's last submission that uses the buffer
+    last_value: u64 = 0,
+};
+
+/// The command buffer that is being recorded
+const Segment = struct {
+    lane: Lane,
+    cmd: types.CommandBuffer,
+    /// What the other queue must have reached first
+    wait_value: u64 = 0,
+};
+
+const LaneBuffers = struct {
+    buffers: std.ArrayListUnmanaged(batch.ReusableCommandBuffer) = .empty,
+    used: usize = 0,
 };
 
 /// Frame synchronization data
 pub const FrameSync = struct {
-    /// Command buffers for this frame
-    compute_cmd: ?command.CommandBuffer = null,
-    transfer_cmd: ?command.CommandBuffer = null,
-    /// Fence for frame completion
-    fence: ?command.Fence = null,
-    /// Timeline semaphore value for this frame
-    timeline_value: u64 = 0,
+    lanes: [2]LaneBuffers = .{ .{}, .{} },
+    /// Frame completion, if there are no timeline semaphores
+    fence: command.Fence,
+    /// The number of the frame that uses this slot, counted from 1
+    serial: u64 = 0,
+    /// Timeline values that complete this frame
+    values: [2]u64 = .{ 0, 0 },
     /// Whether this frame is in flight
     in_flight: bool = false,
 };
 
 /// Async compute coordinator
+///
+/// Buffers must have exclusive sharing, as `Buffer` creates them. Such a buffer
+/// belongs to one queue family at a time, and the coordinator hands it over. It
+/// takes a buffer that it does not know for one of the queue that uses it first
+/// in the coordinator. If another queue wrote the buffer before, outside the
+/// coordinator, the contents are undefined then: call `declareOwner` first.
+/// To use a buffer outside the coordinator later, see `reclaim`. Work outside
+/// it needs its own synchronization.
+///
+/// After any error but InvalidArgument and NotReady, only `deinit` is allowed.
 pub const AsyncCoordinator = struct {
     ctx: *Context,
     allocator: std.mem.Allocator,
-    options: CoordinatorOptions,
-
-    /// Frame synchronization data
     frames: []FrameSync,
-    /// Current frame index
     current_frame: u32 = 0,
-    /// Global timeline counter
-    timeline_counter: u64 = 0,
-
-    /// Timeline semaphore for coordination
-    timeline_semaphore: ?queue_mod.TimelineSemaphore = null,
-
-    /// Pending operations for current frame
-    pending_ops: std.ArrayListUnmanaged(PendingOperation),
-
-    /// Resource state tracking
-    resource_states: std.AutoHashMapUnmanaged(usize, ResourceState),
-
-    /// Transfer queue (if available separately)
-    transfer_queue: ?types.Queue = null,
-    has_async_transfer: bool = false,
-
-    /// Deadlock detection: track which queue is waiting on which resource
-    /// Key: resource ID, Value: queue index that owns it
-    resource_owners: std.AutoHashMapUnmanaged(usize, u32),
+    serial: u64 = 0,
+    recording: bool = false,
+    segment: ?Segment = null,
+    /// One timeline for each queue, as one semaphore's values may not
+    /// overtake each other
+    timelines: ?[2]queue_mod.TimelineSemaphore = null,
+    transfer_pool: ?types.CommandPool = null,
+    tracked: std.AutoHashMapUnmanaged(types.Buffer, Tracked) = .empty,
 
     const Self = @This();
 
     /// Initialize the async coordinator
-    pub fn init(ctx: *Context, allocator: std.mem.Allocator, options: CoordinatorOptions) !Self {
-        var self = Self{
-            .ctx = ctx,
-            .allocator = allocator,
-            .options = options,
-            .frames = undefined,
-            .pending_ops = .empty,
-            .resource_states = .empty,
-            .resource_owners = .empty,
-        };
+    pub fn init(ctx: *Context, allocator: std.mem.Allocator, options: CoordinatorOptions) err.Error!Self {
+        if (options.frame_count == 0) return err.Error.InvalidArgument;
+        var self = Self{ .ctx = ctx, .allocator = allocator, .frames = &.{} };
+        errdefer self.destroy();
 
-        // Allocate frame sync data
-        self.frames = try allocator.alloc(FrameSync, options.frame_count);
-        errdefer allocator.free(self.frames);
-
-        // Initialize frames
-        for (self.frames) |*frame| {
-            frame.* = .{};
-            frame.fence = try command.Fence.init(ctx, true); // Signaled initially
+        if (options.use_timeline_semaphores and ctx.options.features.timeline_semaphore) {
+            var compute_timeline = try queue_mod.TimelineSemaphore.init(ctx, 0);
+            errdefer compute_timeline.deinit();
+            const transfer_timeline = try queue_mod.TimelineSemaphore.init(ctx, 0);
+            self.timelines = .{ compute_timeline, transfer_timeline };
+        }
+        if (options.prefer_async_transfer and self.timelines != null and ctx.has_async_transfer) {
+            self.transfer_pool = try createPool(ctx, ctx.transfer_queue_family.?);
         }
 
-        // Create timeline semaphore if requested and available
-        if (options.use_timeline_semaphores) {
-            self.timeline_semaphore = queue_mod.TimelineSemaphore.init(ctx, 0) catch null;
+        var frames: std.ArrayListUnmanaged(FrameSync) = .empty;
+        errdefer {
+            for (frames.items) |*frame| frame.fence.deinit();
+            frames.deinit(allocator);
         }
-
-        // Check for async transfer queue
-        self.checkAsyncTransfer();
-
+        frames.ensureTotalCapacityPrecise(allocator, options.frame_count) catch return err.Error.OutOfHostMemory;
+        for (0..options.frame_count) |_| frames.appendAssumeCapacity(.{ .fence = try command.Fence.init(ctx, false) });
+        self.frames = frames.toOwnedSlice(allocator) catch return err.Error.OutOfHostMemory;
         return self;
     }
 
-    /// Deinitialize the coordinator
-    /// Note: Cleanup proceeds even if waitAll fails to prevent resource leaks.
+    /// Deinitialize the coordinator, after the work that it submitted
     pub fn deinit(self: *Self) void {
-        // Wait for all frames to complete
         self.waitAll() catch |e| {
-            std.log.warn("AsyncComputeCoordinator.deinit: waitAll failed: {s}", .{@errorName(e)});
+            std.log.warn("AsyncCoordinator.deinit: waitAll failed: {s}", .{@errorName(e)});
         };
-
-        // Free frame resources
-        for (self.frames) |*frame| {
-            if (frame.compute_cmd) |*cmd| cmd.deinit();
-            if (frame.transfer_cmd) |*cmd| cmd.deinit();
-            if (frame.fence) |*fence| fence.deinit();
-        }
-        self.allocator.free(self.frames);
-
-        if (self.timeline_semaphore) |*sem| {
-            sem.deinit();
-        }
-
-        self.pending_ops.deinit(self.allocator);
-        self.resource_states.deinit(self.allocator);
-        self.resource_owners.deinit(self.allocator);
+        self.destroy();
         self.* = undefined;
     }
 
-    /// Check for potential deadlocks in the pending operations
-    /// A deadlock can occur when:
-    /// - Queue A is waiting for resource R1 owned by Queue B
-    /// - Queue B is waiting for resource R2 owned by Queue A
-    ///
-    /// Returns true if a potential deadlock is detected
-    pub fn detectDeadlock(self: *Self) bool {
-        // Build dependency graph: which queue is waiting on which other queue
-        // queue_waits_on[q1] = set of queues that q1 is waiting on
-        const max_queues: usize = 4; // compute, transfer, sparse binding, etc.
-        var waits_on: [max_queues]std.StaticBitSet(max_queues) = .{std.StaticBitSet(max_queues).initEmpty()} ** max_queues;
-
-        // Analyze pending operations to build wait graph
-        for (self.pending_ops.items) |op| {
-            const src_queue: u32 = if (op.op_type == .upload or op.op_type == .download or op.op_type == .copy)
-                1 // transfer queue
-            else
-                0; // compute queue
-
-            // Check what resources this operation needs
-            if (op.src_buffer) |buf| {
-                const buf_id = @intFromPtr(buf);
-                if (self.resource_owners.get(buf_id)) |owner_queue| {
-                    if (owner_queue != src_queue) {
-                        // This queue waits on another queue
-                        waits_on[src_queue].set(owner_queue);
-                    }
-                }
+    fn destroy(self: *Self) void {
+        for (self.frames) |*frame| {
+            for (&frame.lanes) |*lane| {
+                for (lane.buffers.items) |*cmd| cmd.deinit();
+                lane.buffers.deinit(self.allocator);
             }
-            if (op.dst_buffer) |buf| {
-                const buf_id = @intFromPtr(buf);
-                if (self.resource_owners.get(buf_id)) |owner_queue| {
-                    if (owner_queue != src_queue) {
-                        waits_on[src_queue].set(owner_queue);
-                    }
-                }
-            }
+            frame.fence.deinit();
         }
-
-        // Check for cycles: if A waits on B and B waits on A, that's a deadlock
-        for (0..max_queues) |q1| {
-            for (0..max_queues) |q2| {
-                if (q1 != q2 and waits_on[q1].isSet(q2) and waits_on[q2].isSet(q1)) {
-                    std.log.err("[AsyncCoordinator] Potential deadlock detected!", .{});
-                    std.log.err("  Queue {d} waits on Queue {d}", .{ q1, q2 });
-                    std.log.err("  Queue {d} waits on Queue {d}", .{ q2, q1 });
-                    std.log.err("  This creates a circular wait condition", .{});
-                    return true;
-                }
-            }
-        }
-
-        return false;
+        self.allocator.free(self.frames);
+        if (self.transfer_pool) |pool| self.ctx.device_dispatch.vkDestroyCommandPool.?(self.ctx.device, pool, null);
+        if (self.timelines) |*timelines| for (timelines) |*timeline| timeline.deinit();
+        self.tracked.deinit(self.allocator);
     }
 
-    /// Claim ownership of a resource for a specific queue
-    /// Used for deadlock detection
-    pub fn claimResource(self: *Self, resource_id: usize, queue_id: u32) !void {
-        try self.resource_owners.put(self.allocator, resource_id, queue_id);
-    }
-
-    /// Release ownership of a resource
-    pub fn releaseResource(self: *Self, resource_id: usize) void {
-        _ = self.resource_owners.remove(resource_id);
-    }
-
-    fn checkAsyncTransfer(self: *Self) void {
-        // Check if we have a dedicated transfer queue
-        // This would query queue families in a full implementation
-        self.has_async_transfer = self.options.prefer_async_transfer and
-            self.ctx.transfer_queue != null;
-        if (self.has_async_transfer) {
-            self.transfer_queue = self.ctx.transfer_queue;
-        }
-    }
-
-    /// Begin a new frame
-    pub fn beginFrame(self: *Self) !void {
+    /// Begin a new frame. Waits while the oldest frame still uses its slot.
+    pub fn beginFrame(self: *Self) err.Error!void {
+        if (self.recording) return err.Error.InvalidArgument;
         const frame = &self.frames[self.current_frame];
-
-        // Wait for this frame slot to be available
-        if (frame.in_flight) {
-            if (frame.fence) |fence| {
-                try fence.waitForever();
-                try fence.reset();
-            }
-            frame.in_flight = false;
-        }
-
-        // Reset command buffers
-        if (frame.compute_cmd) |*cmd| {
-            try cmd.reset();
-        } else {
-            frame.compute_cmd = try command.CommandBuffer.init(self.ctx);
-        }
-
-        if (self.has_async_transfer) {
-            if (frame.transfer_cmd) |*cmd| {
-                try cmd.reset();
-            } else {
-                frame.transfer_cmd = try command.CommandBuffer.init(self.ctx);
-            }
-        }
-
-        // Begin recording
-        if (frame.compute_cmd) |cmd| {
-            try cmd.begin();
-        }
-        if (frame.transfer_cmd) |cmd| {
-            try cmd.begin();
-        }
-
-        // Clear pending ops
-        self.pending_ops.clearRetainingCapacity();
+        try self.waitFrame(frame);
+        for (&frame.lanes) |*lane| lane.used = 0;
+        self.serial += 1;
+        frame.serial = self.serial;
+        frame.values = .{ 0, 0 };
+        self.recording = true;
     }
 
-    /// Schedule a buffer transfer
-    pub fn scheduleTransfer(
-        self: *Self,
-        src: *const Buffer,
-        dst: *const Buffer,
-        op: OperationType,
-    ) !void {
+    /// Schedule a copy of as much as fits, from the start of both buffers
+    pub fn scheduleTransfer(self: *Self, src: *const Buffer, dst: *const Buffer, op: OperationType) err.Error!void {
         try self.scheduleTransferRegion(src, dst, op, 0, @min(src.size, dst.size));
     }
 
-    /// Schedule a partial buffer transfer
+    /// Schedule a copy of `size` bytes at the same offset of both buffers
     pub fn scheduleTransferRegion(
         self: *Self,
         src: *const Buffer,
@@ -343,268 +209,156 @@ pub const AsyncCoordinator = struct {
         op: OperationType,
         offset: u64,
         size: u64,
-    ) !void {
+    ) err.Error!void {
+        if (!self.recording) return err.Error.NotReady;
+        if (src.handle == dst.handle or size == 0) return err.Error.InvalidArgument;
+        const limit = @min(src.size, dst.size);
+        if (offset > limit or size > limit - offset) return err.Error.InvalidArgument;
+
+        const lane: Lane = if (self.transfer_pool != null) .transfer else .compute;
+        const uses = [_]BufferUse{
+            .{ .buffer = src.handle, .use = .{ .stage = .{ .transfer = true }, .access = .{ .transfer_read = true } } },
+            .{ .buffer = dst.handle, .use = .{ .stage = .{ .transfer = true }, .access = .{ .transfer_write = true } } },
+        };
+        const cmd = try self.prepare(lane, &uses);
+        const region = types.BufferCopy{ .src_offset = offset, .dst_offset = offset, .size = size };
+        self.ctx.device_dispatch.vkCmdCopyBuffer.?(cmd, src.handle, dst.handle, 1, @ptrCast(&region));
+        if (op == .download) try self.makeVisibleToHost(cmd, dst.handle);
+    }
+
+    /// Schedule a compute dispatch. `reads` and `writes` must name every buffer
+    /// that the shader uses, or the coordinator cannot order the dispatch.
+    /// Pass the pipeline and layout each time. Images are not supported.
+    pub fn scheduleCompute(self: *Self, config: batch.DispatchConfig) err.Error!void {
+        if (config.pipeline == null) return err.Error.InvalidArgument;
+        const cmd = try self.beginCompute(&.{ config.reads, config.writes });
+
+        // The barriers are there already.
+        var plain = config;
+        plain.reads = &.{};
+        plain.writes = &.{};
+        var recorder = batch.BatchRecorder.init(self.allocator, self.ctx, cmd);
+        defer recorder.deinit();
+        _ = try recorder.dispatch(plain);
+    }
+
+    /// Order what follows after everything scheduled so far that uses the same
+    /// buffers, and return the compute command buffer to record it yourself.
+    /// The command buffer is valid until the next call to the coordinator.
+    pub fn beginCompute(self: *Self, accesses: []const []const batch.ResourceAccess) err.Error!types.CommandBuffer {
+        if (!self.recording) return err.Error.NotReady;
+        var uses: std.ArrayListUnmanaged(BufferUse) = .empty;
+        defer uses.deinit(self.allocator);
+        for (accesses) |list| {
+            for (list) |entry| try addUse(self.allocator, &uses, entry);
+        }
+        return self.prepare(.compute, uses.items);
+    }
+
+    /// Say which queue used the buffer last, outside the coordinator. Its first
+    /// use here then follows everything that was submitted to that queue before,
+    /// and the buffer changes hands if it needs to.
+    ///
+    /// Returns InvalidArgument if the coordinator knows the buffer already (see
+    /// `forget`), or does not use the transfer queue.
+    pub fn declareOwner(self: *Self, buffer: *const Buffer, owner: Lane) err.Error!void {
+        if (owner == .transfer and self.transfer_pool == null) return err.Error.InvalidArgument;
+        const known = self.tracked.getOrPut(self.allocator, buffer.handle) catch return err.Error.OutOfHostMemory;
+        if (known.found_existing) return err.Error.InvalidArgument;
+        // Unknown work counts as a write of any kind.
+        known.value_ptr.* = .{ .owner = owner, .state = .{ .write = .{
+            .stage = .{ .all_commands = true },
+            .access = .{ .memory_write = true },
+        } } };
+    }
+
+    /// Give a buffer back to the compute queue, for use outside the
+    /// coordinator once the frame has completed.
+    pub fn reclaim(self: *Self, buffer: *const Buffer) err.Error!void {
+        if (!self.recording) return err.Error.NotReady;
+        _ = try self.prepare(.compute, &.{.{
+            .buffer = buffer.handle,
+            .use = .{ .stage = .{ .all_commands = true }, .access = .{ .memory_read = true, .memory_write = true } },
+        }});
+    }
+
+    /// Forget a buffer. Call this before destroying it, as a new buffer may
+    /// get the same handle.
+    pub fn forget(self: *Self, buffer: *const Buffer) void {
+        _ = self.tracked.remove(buffer.handle);
+    }
+
+    /// End the current frame and submit it
+    pub fn endFrame(self: *Self) err.Error!void {
+        if (!self.recording) return err.Error.NotReady;
         const frame = &self.frames[self.current_frame];
-
-        // Get the appropriate command buffer
-        const cmd = if (self.has_async_transfer and op != .compute)
-            frame.transfer_cmd orelse frame.compute_cmd
-        else
-            frame.compute_cmd;
-
-        if (cmd == null) {
-            std.log.warn("AsyncCompute.recordCopy: no command buffer available for frame {d}", .{self.current_frame});
-            return err.Error.NotReady;
+        if (self.timelines == null) {
+            // The fence needs a submission even if the frame is empty.
+            if (self.segment == null) try self.openSegment(.compute);
+            try frame.fence.reset();
         }
-
-        // Insert barrier if needed based on resource state
-        try self.insertBarrierIfNeeded(cmd.?.handle, src, .transfer_src);
-        try self.insertBarrierIfNeeded(cmd.?.handle, dst, .transfer_dst);
-
-        // Record the copy command
-        const copy_region = types.BufferCopy{
-            .src_offset = offset,
-            .dst_offset = offset,
-            .size = size,
-        };
-
-        self.ctx.device_dispatch.vkCmdCopyBuffer.?(
-            cmd.?.handle,
-            src.handle,
-            dst.handle,
-            1,
-            @ptrCast(&copy_region),
-        );
-
-        // Update resource states
-        try self.resource_states.put(self.allocator, @intFromPtr(src), .transfer_src);
-        try self.resource_states.put(self.allocator, @intFromPtr(dst), .transfer_dst);
-
-        // Track pending operation
-        self.timeline_counter += 1;
-        try self.pending_ops.append(self.allocator, .{
-            .op_type = op,
-            .signal_value = self.timeline_counter,
-            .src_buffer = src,
-            .dst_buffer = dst,
-            .size = size,
-            .offset = offset,
-        });
-    }
-
-    /// Schedule a compute dispatch
-    pub fn scheduleCompute(
-        self: *Self,
-        workgroups_x: u32,
-        workgroups_y: u32,
-        workgroups_z: u32,
-    ) !void {
-        const frame = &self.frames[self.current_frame];
-        const cmd = frame.compute_cmd orelse return err.Error.Unknown;
-
-        // The caller should have already bound pipeline and descriptors
-        self.ctx.device_dispatch.vkCmdDispatch.?(
-            cmd.handle,
-            workgroups_x,
-            workgroups_y,
-            workgroups_z,
-        );
-
-        // Track pending operation
-        self.timeline_counter += 1;
-        try self.pending_ops.append(self.allocator, .{
-            .op_type = .compute,
-            .signal_value = self.timeline_counter,
-            .workgroups = .{ workgroups_x, workgroups_y, workgroups_z },
-        });
-    }
-
-    /// Insert a memory barrier
-    pub fn barrier(self: *Self, src_stage: types.PipelineStageFlags, dst_stage: types.PipelineStageFlags) void {
-        const frame = &self.frames[self.current_frame];
-        const cmd = frame.compute_cmd orelse return;
-
-        const memory_barrier = types.MemoryBarrier{
-            .src_access_mask = .{ .shader_write = true, .transfer_write = true },
-            .dst_access_mask = .{ .shader_read = true, .transfer_read = true },
-        };
-
-        self.ctx.device_dispatch.vkCmdPipelineBarrier.?(
-            cmd.handle,
-            src_stage,
-            dst_stage,
-            0,
-            1,
-            @ptrCast(&memory_barrier),
-            0,
-            null,
-            0,
-            null,
-        );
-    }
-
-    /// Insert barrier if resource state requires it
-    fn insertBarrierIfNeeded(
-        self: *Self,
-        cmd: types.CommandBuffer,
-        buffer: *const Buffer,
-        target_state: ResourceState,
-    ) !void {
-        const current_state = self.resource_states.get(@intFromPtr(buffer)) orelse .undefined;
-
-        // Determine if barrier is needed
-        const needs_barrier = switch (current_state) {
-            .undefined => false,
-            .transfer_src => target_state != .transfer_src,
-            .transfer_dst => true, // Always barrier after write
-            .compute_write, .compute_read_write => true, // Always barrier after write
-            .compute_read => target_state == .compute_write or target_state == .transfer_dst,
-            .host_write => true,
-            .host_read => target_state == .host_write or target_state == .transfer_dst,
-        };
-
-        if (needs_barrier) {
-            const buffer_barrier = types.BufferMemoryBarrier{
-                .src_access_mask = self.stateToAccessMask(current_state, true),
-                .dst_access_mask = self.stateToAccessMask(target_state, false),
-                .src_queue_family_index = types.QUEUE_FAMILY_IGNORED,
-                .dst_queue_family_index = types.QUEUE_FAMILY_IGNORED,
-                .buffer = buffer.handle,
-                .offset = 0,
-                .size = types.WHOLE_SIZE,
-            };
-
-            self.ctx.device_dispatch.vkCmdPipelineBarrier.?(
-                cmd,
-                self.stateToStageFlags(current_state),
-                self.stateToStageFlags(target_state),
-                0,
-                0,
-                null,
-                1,
-                @ptrCast(&buffer_barrier),
-                0,
-                null,
-            );
-        }
-    }
-
-    fn stateToAccessMask(self: Self, state: ResourceState, is_src: bool) types.AccessFlags {
-        _ = self;
-        _ = is_src;
-        return switch (state) {
-            .undefined => .{},
-            .transfer_src => .{ .transfer_read = true },
-            .transfer_dst => .{ .transfer_write = true },
-            .compute_read => .{ .shader_read = true },
-            .compute_write => .{ .shader_write = true },
-            .compute_read_write => .{ .shader_read = true, .shader_write = true },
-            .host_read => .{ .host_read = true },
-            .host_write => .{ .host_write = true },
-        };
-    }
-
-    fn stateToStageFlags(self: Self, state: ResourceState) types.PipelineStageFlags {
-        _ = self;
-        return switch (state) {
-            .undefined => .{ .top_of_pipe = true },
-            .transfer_src, .transfer_dst => .{ .transfer = true },
-            .compute_read, .compute_write, .compute_read_write => .{ .compute_shader = true },
-            .host_read, .host_write => .{ .host = true },
-        };
-    }
-
-    /// End the current frame and submit
-    pub fn endFrame(self: *Self) !void {
-        const frame = &self.frames[self.current_frame];
-
-        // End command buffer recording
-        if (frame.compute_cmd) |cmd| {
-            try cmd.end();
-        }
-        if (frame.transfer_cmd) |cmd| {
-            try cmd.end();
-        }
-
-        // Submit with synchronization
-        if (self.has_async_transfer) {
-            // Submit transfer first, then compute
-            try self.submitTransfer(frame);
-            try self.submitCompute(frame);
-        } else {
-            // Just submit compute (which includes transfers)
-            try self.submitCompute(frame);
-        }
-
+        try self.closeSegment(if (self.timelines == null) frame.fence.handle else null);
         frame.in_flight = true;
-
-        // Advance to next frame
+        self.recording = false;
         self.current_frame = (self.current_frame + 1) % @as(u32, @intCast(self.frames.len));
     }
 
-    fn submitTransfer(self: *Self, frame: *FrameSync) !void {
-        if (frame.transfer_cmd == null) {
-            // No transfer commands recorded this frame - skip submit
-            return;
-        }
-
-        const submit_info = types.SubmitInfo{
-            .command_buffer_count = 1,
-            .p_command_buffers = @ptrCast(&frame.transfer_cmd.?.handle),
-        };
-
-        const result = self.ctx.device_dispatch.vkQueueSubmit.?(
-            self.transfer_queue orelse self.ctx.compute_queue,
-            1,
-            @ptrCast(&submit_info),
-            null,
-        );
-        if (result != .success) return err.fromVkResult(result);
+    /// Mark everything scheduled so far. With timeline semaphores this submits
+    /// it; without, the marker completes together with the frame.
+    pub fn mark(self: *Self) err.Error!Marker {
+        if (self.timelines != null) try self.closeSegment(null);
+        const values = if (self.timelines) |t| [2]u64{ t[0].current_value, t[1].current_value } else .{ 0, 0 };
+        return .{ .frame = self.serial, .values = values };
     }
 
-    fn submitCompute(self: *Self, frame: *FrameSync) !void {
-        if (frame.compute_cmd == null) {
-            // No compute commands recorded this frame - skip submit
-            return;
-        }
-
-        const submit_info = types.SubmitInfo{
-            .command_buffer_count = 1,
-            .p_command_buffers = @ptrCast(&frame.compute_cmd.?.handle),
-        };
-
-        const result = self.ctx.device_dispatch.vkQueueSubmit.?(
-            self.ctx.compute_queue,
-            1,
-            @ptrCast(&submit_info),
-            if (frame.fence) |f| f.handle else null,
-        );
-        if (result != .success) return err.fromVkResult(result);
+    /// Mark the compute commands recorded so far, without submitting them. Call
+    /// it only while a frame is open.
+    pub fn recordingMarker(self: *const Self) Marker {
+        return .{ .frame = self.serial, .values = .{ self.pendingValue(.compute), 0 } };
     }
 
-    /// Wait for all pending work to complete
-    pub fn waitAll(self: *Self) !void {
+    /// Whether everything before the marker has been submitted
+    pub fn isSubmitted(self: *const Self, marker: Marker) bool {
+        if (self.timelines) |timelines| {
+            for (timelines, marker.values) |timeline, value| if (timeline.current_value < value) return false;
+            return true;
+        }
+        return !(self.recording and marker.frame == self.serial);
+    }
+
+    /// Wait until the device has passed the marker. Returns false on timeout,
+    /// and NotReady if the marker's frame has to end first.
+    pub fn waitFor(self: *Self, marker: Marker, timeout_ns: u64) err.Error!bool {
+        if (self.timelines) |*timelines| {
+            for (timelines, marker.values) |*timeline, value| {
+                if (!try timeline.wait(value, timeout_ns)) return false;
+            }
+            return true;
+        }
+        if (self.recording and marker.frame == self.serial) return err.Error.NotReady;
         for (self.frames) |*frame| {
-            if (frame.in_flight) {
-                if (frame.fence) |fence| {
-                    try fence.waitForever();
-                }
-                frame.in_flight = false;
-            }
+            // A later frame in the slot means that the marker's one is done.
+            if (frame.serial == marker.frame and frame.in_flight) return frame.fence.wait(timeout_ns);
+        }
+        return true;
+    }
+
+    /// Wait for all submitted frames to complete
+    pub fn waitAll(self: *Self) err.Error!void {
+        for (self.frames) |*frame| try self.waitFrame(frame);
+        // Segments of a frame that never ended.
+        if (self.timelines) |*timelines| {
+            for (timelines) |*timeline| _ = try timeline.wait(timeline.current_value, std.math.maxInt(u64));
         }
     }
 
-    /// Wait for the current frame to complete
-    pub fn waitCurrentFrame(self: *Self) !void {
-        const frame = &self.frames[self.current_frame];
-        if (frame.in_flight) {
-            if (frame.fence) |fence| {
-                try fence.waitForever();
-            }
-        }
+    /// Wait for the frame that ended last
+    pub fn waitCurrentFrame(self: *Self) err.Error!void {
+        const count: u32 = @intCast(self.frames.len);
+        try self.waitFrame(&self.frames[(self.current_frame + count - 1) % count]);
     }
 
-    /// Get the number of frames in flight
+    /// Get the number of frames that nobody has waited for yet
     pub fn framesInFlight(self: Self) u32 {
         var count: u32 = 0;
         for (self.frames) |frame| {
@@ -620,9 +374,172 @@ pub const AsyncCoordinator = struct {
 
     /// Check if async transfer is being used
     pub fn hasAsyncTransfer(self: Self) bool {
-        return self.has_async_transfer;
+        return self.transfer_pool != null;
+    }
+
+    fn waitFrame(self: *Self, frame: *FrameSync) err.Error!void {
+        if (!frame.in_flight) return;
+        if (self.timelines) |*timelines| {
+            for (timelines, frame.values) |*timeline, value| _ = try timeline.wait(value, std.math.maxInt(u64));
+        } else try frame.fence.waitForever();
+        frame.in_flight = false;
+    }
+
+    // ============ Dependencies ============
+
+    const BufferUse = struct { buffer: types.Buffer, use: access_state.Use };
+
+    fn addUse(allocator: std.mem.Allocator, uses: *std.ArrayListUnmanaged(BufferUse), entry: batch.ResourceAccess) err.Error!void {
+        const buffer = switch (entry.resource) {
+            .buffer => |handle| handle,
+            .image => return err.Error.InvalidArgument,
+        };
+        const use = access_state.Use{ .stage = entry.stage, .access = entry.access };
+        for (uses.items) |*known| if (known.buffer == buffer) {
+            known.use = known.use.merge(use);
+            return;
+        };
+        uses.append(allocator, .{ .buffer = buffer, .use = use }) catch return err.Error.OutOfHostMemory;
+    }
+
+    /// Open a segment on `lane` and record what must come before these uses.
+    fn prepare(self: *Self, lane: Lane, uses: []const BufferUse) err.Error!types.CommandBuffer {
+        self.tracked.ensureUnusedCapacity(self.allocator, @intCast(uses.len)) catch return err.Error.OutOfHostMemory;
+        for (uses) |entry| {
+            const known = self.tracked.getOrPutAssumeCapacity(entry.buffer);
+            if (!known.found_existing) known.value_ptr.* = .{ .owner = lane };
+            if (known.value_ptr.owner != lane) try self.release(entry.buffer, known.value_ptr);
+        }
+        try self.openSegment(lane);
+        const segment = &self.segment.?;
+        const pipelineBarrier = self.ctx.device_dispatch.vkCmdPipelineBarrier.?;
+        var dependency = access_state.Dependency{};
+        for (uses) |entry| {
+            const buffer = self.tracked.getPtr(entry.buffer).?;
+            if (buffer.owner == lane) {
+                const step = buffer.state.next(entry.use);
+                buffer.state = step.state;
+                dependency = dependency.merge(step.dependency);
+            } else {
+                segment.wait_value = @max(segment.wait_value, buffer.last_value);
+                // After all commands, so that it follows the semaphore. Before
+                // all, as later reads in other stages get no barrier.
+                self.recordOwnership(segment.cmd, entry.buffer, buffer.owner, lane, .{
+                    .src = .{ .stage = .{ .all_commands = true }, .access = .{} },
+                    .dst = .{ .stage = .{ .all_commands = true }, .access = .{ .memory_read = true, .memory_write = true } },
+                });
+                buffer.* = .{ .owner = lane, .state = (access_state.AccessState{}).next(entry.use).state };
+            }
+            buffer.last_value = self.pendingValue(lane);
+        }
+        _ = dependency.record(pipelineBarrier, segment.cmd);
+        return segment.cmd;
+    }
+
+    /// Record the owner's half of an ownership transfer.
+    fn release(self: *Self, handle: types.Buffer, buffer: *Tracked) err.Error!void {
+        try self.openSegment(buffer.owner);
+        const to: Lane = if (buffer.owner == .compute) .transfer else .compute;
+        const everything = access_state.Use{ .stage = .{ .bottom_of_pipe = true }, .access = .{ .memory_write = true } };
+        var step = buffer.state.next(everything);
+        step.dependency.dst.access = .{};
+        self.recordOwnership(self.segment.?.cmd, handle, buffer.owner, to, step.dependency);
+        buffer.last_value = self.pendingValue(buffer.owner);
+    }
+
+    fn recordOwnership(self: *Self, cmd: types.CommandBuffer, handle: types.Buffer, from: Lane, to: Lane, dependency: access_state.Dependency) void {
+        const barrier = types.BufferMemoryBarrier{
+            .src_access_mask = dependency.src.access,
+            .dst_access_mask = dependency.dst.access,
+            .src_queue_family_index = self.family(from),
+            .dst_queue_family_index = self.family(to),
+            .buffer = handle,
+            .offset = 0,
+            .size = types.WHOLE_SIZE,
+        };
+        self.ctx.device_dispatch.vkCmdPipelineBarrier.?(cmd, dependency.src.stage, dependency.dst.stage, .{}, 0, null, 1, @ptrCast(&barrier), 0, null);
+    }
+
+    fn makeVisibleToHost(self: *Self, cmd: types.CommandBuffer, handle: types.Buffer) err.Error!void {
+        const buffer = self.tracked.getPtr(handle).?;
+        const step = buffer.state.next(.{ .stage = .{ .host = true }, .access = .{ .host_read = true } });
+        buffer.state = step.state;
+        _ = step.dependency.record(self.ctx.device_dispatch.vkCmdPipelineBarrier.?, cmd);
+    }
+
+    // ============ Segments ============
+
+    fn family(self: *const Self, lane: Lane) u32 {
+        return if (lane == .compute) self.ctx.compute_queue_family else self.ctx.transfer_queue_family.?;
+    }
+
+    /// The timeline value that the open segment of `lane` will signal.
+    fn pendingValue(self: *const Self, lane: Lane) u64 {
+        const timelines = self.timelines orelse return 0;
+        return timelines[@intFromEnum(lane)].current_value + 1;
+    }
+
+    fn openSegment(self: *Self, lane: Lane) err.Error!void {
+        if (self.segment) |segment| {
+            if (segment.lane == lane) return;
+            try self.closeSegment(null);
+        }
+        const buffers = &self.frames[self.current_frame].lanes[@intFromEnum(lane)];
+        if (buffers.used == buffers.buffers.items.len) {
+            const pool = if (lane == .compute) self.ctx.command_pool else self.transfer_pool.?;
+            buffers.buffers.ensureUnusedCapacity(self.allocator, 1) catch return err.Error.OutOfHostMemory;
+            buffers.buffers.appendAssumeCapacity(try .init(self.ctx, pool));
+        }
+        const cmd = try buffers.buffers.items[buffers.used].beginOneTime();
+        buffers.used += 1;
+        self.segment = .{ .lane = lane, .cmd = cmd.buffer };
+    }
+
+    /// End and submit the open segment, if there is one.
+    fn closeSegment(self: *Self, fence: ?types.Fence) err.Error!void {
+        const segment = self.segment orelse return;
+        self.segment = null;
+        const lane = @intFromEnum(segment.lane);
+        const frame = &self.frames[self.current_frame];
+        _ = try frame.lanes[lane].buffers.items[frame.lanes[lane].used - 1].end();
+
+        const value = self.pendingValue(segment.lane);
+        const wait_stage = types.PipelineStageFlags{ .all_commands = true };
+        const has_wait = segment.wait_value > 0;
+        var timeline_info = types.TimelineSemaphoreSubmitInfo{
+            .wait_semaphore_value_count = @intFromBool(has_wait),
+            .p_wait_semaphore_values = @ptrCast(&segment.wait_value),
+            .signal_semaphore_value_count = 1,
+            .p_signal_semaphore_values = @ptrCast(&value),
+        };
+        var submit_info = types.SubmitInfo{ .command_buffer_count = 1, .p_command_buffers = @ptrCast(&segment.cmd) };
+        if (self.timelines) |*timelines| {
+            submit_info.p_next = &timeline_info;
+            submit_info.wait_semaphore_count = @intFromBool(has_wait);
+            submit_info.p_wait_semaphores = @ptrCast(&timelines[1 - lane].handle);
+            submit_info.p_wait_dst_stage_mask = @ptrCast(&wait_stage);
+            submit_info.signal_semaphore_count = 1;
+            submit_info.p_signal_semaphores = @ptrCast(&timelines[lane].handle);
+        }
+        const queue = if (segment.lane == .compute) self.ctx.compute_queue else self.ctx.transfer_queue.?;
+        const result = self.ctx.device_dispatch.vkQueueSubmit.?(queue, 1, @ptrCast(&submit_info), fence);
+        if (result != .success) return err.fromVkResult(result);
+        // Only now, as nobody may wait for a value that never comes.
+        if (self.timelines) |*timelines| timelines[lane].current_value = value;
+        frame.values[lane] = value;
     }
 };
+
+fn createPool(ctx: *Context, queue_family: u32) err.Error!types.CommandPool {
+    const create_info = types.CommandPoolCreateInfo{
+        .flags = .{ .reset_command_buffer = true },
+        .queue_family_index = queue_family,
+    };
+    var pool: types.CommandPool = undefined;
+    const result = ctx.device_dispatch.vkCreateCommandPool.?(ctx.device, &create_info, null, &pool);
+    if (result != .success) return err.fromVkResult(result);
+    return pool;
+}
 
 /// Simple double-buffer helper for streaming compute
 pub const StreamBuffer = struct {
@@ -648,476 +565,25 @@ pub const StreamBuffer = struct {
 };
 
 // =============================================================================
-// Signal/Wait Abstraction
-// =============================================================================
-
-/// Named synchronization point
-pub const SyncPoint = struct {
-    name: []const u8,
-    timeline_value: u64,
-    frame_index: u32,
-    signaled: bool = false,
-};
-
-/// Signal/Wait event for high-level synchronization
-pub const SyncEvent = struct {
-    /// Unique event ID
-    id: u32,
-    /// Human-readable name
-    name: []const u8,
-    /// Associated sync point
-    sync_point: SyncPoint,
-    /// Operations that must complete before this event
-    dependencies: std.ArrayListUnmanaged(u32),
-};
-
-/// High-level synchronization manager with signal/wait semantics
-pub const SyncManager = struct {
-    allocator: std.mem.Allocator,
-    ctx: *Context,
-    coordinator: *AsyncCoordinator,
-
-    /// Named sync points
-    sync_points: std.StringHashMapUnmanaged(SyncPoint),
-
-    /// Pending signals
-    pending_signals: std.ArrayListUnmanaged(SyncPoint),
-
-    /// Pending waits
-    pending_waits: std.ArrayListUnmanaged(struct {
-        point_name: []const u8,
-        /// Callback that receives optional user_data - implementations must handle null safely
-        callback: ?*const fn (?*anyopaque) void,
-        user_data: ?*anyopaque,
-    }),
-
-    /// Global timeline counter
-    next_timeline: u64 = 1,
-
-    const Self = @This();
-
-    /// Initialize the sync manager
-    pub fn init(allocator: std.mem.Allocator, ctx: *Context, coordinator: *AsyncCoordinator) Self {
-        return .{
-            .allocator = allocator,
-            .ctx = ctx,
-            .coordinator = coordinator,
-            .sync_points = .{},
-            .pending_signals = .{},
-            .pending_waits = .{},
-        };
-    }
-
-    /// Deinitialize
-    pub fn deinit(self: *Self) void {
-        self.sync_points.deinit(self.allocator);
-        self.pending_signals.deinit(self.allocator);
-        self.pending_waits.deinit(self.allocator);
-    }
-
-    /// Create a new sync point (signals when current work completes)
-    pub fn signal(self: *Self, name: []const u8) !void {
-        const timeline_value = self.next_timeline;
-        self.next_timeline += 1;
-
-        const point = SyncPoint{
-            .name = name,
-            .timeline_value = timeline_value,
-            .frame_index = self.coordinator.current_frame,
-            .signaled = false,
-        };
-
-        try self.sync_points.put(self.allocator, name, point);
-        try self.pending_signals.append(self.allocator, point);
-
-        // Insert memory barrier to ensure visibility
-        self.coordinator.barrier(
-            .{ .compute_shader = true, .transfer = true },
-            .{ .compute_shader = true, .transfer = true },
-        );
-    }
-
-    /// Wait for a sync point to be signaled
-    pub fn wait(self: *Self, name: []const u8) !void {
-        const point = self.sync_points.get(name) orelse return error.SyncPointNotFound;
-
-        if (point.signaled) {
-            return; // Already signaled, no need to wait
-        }
-
-        // If we're in the same frame, just insert a barrier
-        if (point.frame_index == self.coordinator.current_frame) {
-            self.coordinator.barrier(
-                .{ .compute_shader = true, .transfer = true },
-                .{ .compute_shader = true, .transfer = true },
-            );
-            return;
-        }
-
-        // Cross-frame wait - use timeline semaphore if available
-        if (self.coordinator.timeline_semaphore) |sem| {
-            try sem.waitHost(point.timeline_value, std.math.maxInt(u64));
-        } else {
-            // Fall back to fence wait
-            try self.coordinator.waitAll();
-        }
-    }
-
-    /// Wait with callback (non-blocking registration)
-    /// The callback receives optional user_data and must handle null safely.
-    pub fn waitAsync(
-        self: *Self,
-        name: []const u8,
-        callback: *const fn (?*anyopaque) void,
-        user_data: ?*anyopaque,
-    ) !void {
-        try self.pending_waits.append(self.allocator, .{
-            .point_name = name,
-            .callback = callback,
-            .user_data = user_data,
-        });
-    }
-
-    /// Check and process pending waits
-    /// Note: Callbacks receive user_data which may be null. Callbacks must handle null safely.
-    pub fn processPendingWaits(self: *Self) void {
-        var i: usize = 0;
-        while (i < self.pending_waits.items.len) {
-            const wait_info = self.pending_waits.items[i];
-            if (self.sync_points.get(wait_info.point_name)) |point| {
-                if (point.signaled) {
-                    if (wait_info.callback) |cb| {
-                        // Pass user_data directly - callback signature accepts optional pointer
-                        // Callback implementations must handle the null case appropriately
-                        cb(wait_info.user_data);
-                    }
-                    _ = self.pending_waits.orderedRemove(i);
-                    continue;
-                }
-            }
-            i += 1;
-        }
-    }
-
-    /// Mark sync points as signaled after frame completion
-    pub fn markSignaled(self: *Self, frame_index: u32) void {
-        var iter = self.sync_points.iterator();
-        while (iter.next()) |entry| {
-            if (entry.value_ptr.frame_index == frame_index and !entry.value_ptr.signaled) {
-                entry.value_ptr.signaled = true;
-            }
-        }
-    }
-
-    /// Clear all sync points for a frame (when reusing)
-    pub fn clearFrame(self: *Self, frame_index: u32) void {
-        var to_remove = std.ArrayListUnmanaged([]const u8).empty;
-        defer to_remove.deinit(self.allocator);
-
-        var iter = self.sync_points.iterator();
-        while (iter.next()) |entry| {
-            if (entry.value_ptr.frame_index == frame_index) {
-                to_remove.append(self.allocator, entry.key_ptr.*) catch {
-                    // Log allocation failure - sync point won't be removed this frame
-                    // but will eventually be cleaned up or overwritten
-                    std.log.warn("TimelineSemaphoreSync: failed to track sync point for removal", .{});
-                    continue;
-                };
-            }
-        }
-
-        for (to_remove.items) |key| {
-            _ = self.sync_points.remove(key);
-        }
-    }
-
-    /// Get current timeline value
-    pub fn getTimelineValue(self: Self) u64 {
-        return self.next_timeline - 1;
-    }
-
-    /// Check if a sync point exists and is signaled
-    pub fn isSignaled(self: Self, name: []const u8) bool {
-        if (self.sync_points.get(name)) |point| {
-            return point.signaled;
-        }
-        return false;
-    }
-};
-
-/// GPU Event wrapper for fine-grained GPU-side synchronization
-///
-/// VkEvent allows efficient intra-queue synchronization where one command
-/// signals an event and later commands wait on it without CPU round-trip.
-///
-/// ## Usage
-///
-/// ```zig
-/// // Create an event
-/// var event = try GpuEvent.init(&ctx, allocator, "my_event");
-/// defer event.deinit();
-///
-/// // In command buffer:
-/// event.cmdSet(cmd, .{ .compute_shader = true });  // Signal after compute
-/// // ... more compute commands ...
-/// event.cmdWait(cmd, .{ .compute_shader = true }, .{ .compute_shader = true });
-/// ```
-pub const GpuEvent = struct {
-    ctx: *Context,
-    allocator: std.mem.Allocator,
-    handle: types.Event,
-    name: []const u8,
-    is_device_only: bool = false,
-
-    const Self = @This();
-
-    /// Create a GPU event
-    pub fn init(ctx: *Context, allocator: std.mem.Allocator, name: []const u8) !Self {
-        return initWithFlags(ctx, allocator, name, .{});
-    }
-
-    /// Create a device-only GPU event (more efficient, but can't be queried from host)
-    pub fn initDeviceOnly(ctx: *Context, allocator: std.mem.Allocator, name: []const u8) !Self {
-        return initWithFlags(ctx, allocator, name, .{ .device_only = true });
-    }
-
-    /// Create a GPU event with custom flags
-    pub fn initWithFlags(
-        ctx: *Context,
-        allocator: std.mem.Allocator,
-        name: []const u8,
-        flags: types.EventCreateFlags,
-    ) !Self {
-        const create_info = types.EventCreateInfo{
-            .flags = flags,
-        };
-
-        var event_handle: types.Event = undefined;
-        const result = ctx.device_dispatch.vkCreateEvent.?(
-            ctx.device,
-            &create_info,
-            null,
-            &event_handle,
-        );
-        if (result != .success) return err.fromVkResult(result);
-
-        return .{
-            .ctx = ctx,
-            .allocator = allocator,
-            .handle = event_handle,
-            .name = name,
-            .is_device_only = flags.device_only,
-        };
-    }
-
-    /// Destroy the event
-    pub fn deinit(self: *Self) void {
-        if (self.ctx.device_dispatch.vkDestroyEvent) |destroy| {
-            destroy(self.ctx.device, self.handle, null);
-        }
-        self.* = undefined;
-    }
-
-    /// Set the event from the host (not available for device-only events)
-    pub fn setHost(self: *Self) !void {
-        if (self.is_device_only) return error.DeviceOnlyEvent;
-
-        const result = self.ctx.device_dispatch.vkSetEvent.?(self.ctx.device, self.handle);
-        if (result != .success) return err.fromVkResult(result);
-    }
-
-    /// Reset the event from the host (not available for device-only events)
-    pub fn resetHost(self: *Self) !void {
-        if (self.is_device_only) return error.DeviceOnlyEvent;
-
-        const result = self.ctx.device_dispatch.vkResetEvent.?(self.ctx.device, self.handle);
-        if (result != .success) return err.fromVkResult(result);
-    }
-
-    /// Query event status from host (not available for device-only events)
-    pub fn getStatus(self: Self) !bool {
-        if (self.is_device_only) return error.DeviceOnlyEvent;
-
-        const result = self.ctx.device_dispatch.vkGetEventStatus.?(self.ctx.device, self.handle);
-        return switch (result) {
-            .event_set => true,
-            .event_reset => false,
-            else => err.fromVkResult(result),
-        };
-    }
-
-    /// Record command to set (signal) the event in command buffer
-    pub fn cmdSet(self: Self, cmd: types.CommandBuffer, stage_mask: types.PipelineStageFlags) void {
-        if (self.ctx.device_dispatch.vkCmdSetEvent) |set_event| {
-            set_event(cmd, self.handle, stage_mask);
-        }
-    }
-
-    /// Record command to reset the event in command buffer
-    pub fn cmdReset(self: Self, cmd: types.CommandBuffer, stage_mask: types.PipelineStageFlags) void {
-        if (self.ctx.device_dispatch.vkCmdResetEvent) |reset_event| {
-            reset_event(cmd, self.handle, stage_mask);
-        }
-    }
-
-    /// Record command to wait on the event in command buffer
-    pub fn cmdWait(
-        self: Self,
-        cmd: types.CommandBuffer,
-        src_stage_mask: types.PipelineStageFlags,
-        dst_stage_mask: types.PipelineStageFlags,
-    ) void {
-        self.cmdWaitWithBarrier(cmd, src_stage_mask, dst_stage_mask, null, null, null);
-    }
-
-    /// Record command to wait on the event with memory barriers
-    pub fn cmdWaitWithBarrier(
-        self: Self,
-        cmd: types.CommandBuffer,
-        src_stage_mask: types.PipelineStageFlags,
-        dst_stage_mask: types.PipelineStageFlags,
-        memory_barriers: ?[]const types.MemoryBarrier,
-        buffer_barriers: ?[]const types.BufferMemoryBarrier,
-        image_barriers: ?[]const types.ImageMemoryBarrier,
-    ) void {
-        if (self.ctx.device_dispatch.vkCmdWaitEvents) |wait_events| {
-            wait_events(
-                cmd,
-                1,
-                @ptrCast(&self.handle),
-                src_stage_mask,
-                dst_stage_mask,
-                if (memory_barriers) |mb| @intCast(mb.len) else 0,
-                if (memory_barriers) |mb| mb.ptr else null,
-                if (buffer_barriers) |bb| @intCast(bb.len) else 0,
-                if (buffer_barriers) |bb| bb.ptr else null,
-                if (image_barriers) |ib| @intCast(ib.len) else 0,
-                if (image_barriers) |ib| ib.ptr else null,
-            );
-        }
-    }
-
-    /// Get the raw Vulkan handle
-    pub fn getHandle(self: Self) types.Event {
-        return self.handle;
-    }
-};
-
-/// Batch of GPU events for multi-event synchronization
-pub const GpuEventBatch = struct {
-    events: std.ArrayListUnmanaged(GpuEvent),
-    allocator: std.mem.Allocator,
-
-    const Self = @This();
-
-    pub fn init(allocator: std.mem.Allocator) Self {
-        return .{
-            .events = .{},
-            .allocator = allocator,
-        };
-    }
-
-    pub fn deinit(self: *Self) void {
-        for (self.events.items) |*event| {
-            event.deinit();
-        }
-        self.events.deinit(self.allocator);
-    }
-
-    /// Add an event to the batch
-    pub fn add(self: *Self, event: GpuEvent) !void {
-        try self.events.append(self.allocator, event);
-    }
-
-    /// Create and add a new event
-    pub fn createAndAdd(self: *Self, ctx: *Context, name: []const u8) !*GpuEvent {
-        const event = try GpuEvent.init(ctx, self.allocator, name);
-        try self.events.append(self.allocator, event);
-        return &self.events.items[self.events.items.len - 1];
-    }
-
-    /// Set all events in command buffer
-    pub fn cmdSetAll(self: Self, cmd: types.CommandBuffer, stage_mask: types.PipelineStageFlags) void {
-        for (self.events.items) |event| {
-            event.cmdSet(cmd, stage_mask);
-        }
-    }
-
-    /// Wait on all events in command buffer
-    /// Handles batches larger than 64 events by issuing multiple wait commands
-    pub fn cmdWaitAll(
-        self: Self,
-        cmd: types.CommandBuffer,
-        src_stage_mask: types.PipelineStageFlags,
-        dst_stage_mask: types.PipelineStageFlags,
-    ) void {
-        if (self.events.items.len == 0) return;
-
-        const wait_events = self.events.items[0].ctx.device_dispatch.vkCmdWaitEvents orelse return;
-
-        // Process events in batches of 64 (Vulkan implementation limit on some drivers)
-        const BATCH_SIZE = 64;
-        var offset: usize = 0;
-
-        while (offset < self.events.items.len) {
-            var handles: [BATCH_SIZE]types.Event = undefined;
-            const remaining = self.events.items.len - offset;
-            const batch_count = @min(remaining, BATCH_SIZE);
-
-            for (self.events.items[offset..][0..batch_count], 0..) |event, i| {
-                handles[i] = event.handle;
-            }
-
-            wait_events(
-                cmd,
-                @intCast(batch_count),
-                &handles,
-                src_stage_mask,
-                dst_stage_mask,
-                0,
-                null,
-                0,
-                null,
-                0,
-                null,
-            );
-
-            offset += batch_count;
-        }
-    }
-
-    /// Get the number of events
-    pub fn count(self: Self) usize {
-        return self.events.items.len;
-    }
-};
-
-// =============================================================================
 // Tests
 // =============================================================================
+
+test {
+    _ = @import("async_compute_test.zig");
+}
 
 test "CoordinatorOptions defaults" {
     const options = CoordinatorOptions{};
     try std.testing.expectEqual(@as(u32, 2), options.frame_count);
     try std.testing.expect(options.use_timeline_semaphores);
-    try std.testing.expectEqual(@as(u32, 64), options.max_pending_ops);
-}
-
-test "ResourceState transitions" {
-    // Just test enum values exist
-    try std.testing.expect(@intFromEnum(ResourceState.undefined) == 0);
-    try std.testing.expect(@intFromEnum(ResourceState.compute_write) != @intFromEnum(ResourceState.compute_read));
 }
 
 test "StreamBuffer swap" {
-    var stream = StreamBuffer{
-        .buffers = undefined,
-        .current = 0,
-    };
-
-    try std.testing.expectEqual(@as(u32, 0), stream.current);
+    var stream = StreamBuffer{ .buffers = undefined };
+    const first = stream.writeBuffer();
     stream.swap();
-    try std.testing.expectEqual(@as(u32, 1), stream.current);
+    try std.testing.expectEqual(first, stream.readBuffer());
+    try std.testing.expect(stream.writeBuffer() != first);
     stream.swap();
-    try std.testing.expectEqual(@as(u32, 0), stream.current);
+    try std.testing.expectEqual(first, stream.writeBuffer());
 }

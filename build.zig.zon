@@ -1,6 +1,6 @@
 .{
     .name = .vulkan,
-    .version = "0.1.23",
+    .version = "0.1.24",
     .minimum_zig_version = "0.16.0",
 
     .fingerprint = 0xbe155a03b5611dce,
@@ -9,6 +9,7 @@
         .thread_pool = .{
             .url = "git+https://gitlab.devnw.com/zig/thread-pool.git?ref=v0.2.12#b748ea2d92f93a5a6d3d06a09ab68d826843dc4c",
             .hash = "thread_pool-0.2.12-11B1BhuZegCe49NH3tHneX-Q3yo4aXD4jaUJi5c654Jt",
+            .lazy = true,
         },
         .otel = .{
             .url = "git+https://gitlab.devnw.com/zig/otel.git?ref=v0.1.32#47d10f1ab666ba93381ab62b9f6832e067cb8a63",

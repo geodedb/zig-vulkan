@@ -12,7 +12,9 @@
 //! - Poll-based file change detection (cross-platform)
 //! - Automatic shader module recreation
 //! - Callback-based notification system
-//! - Thread-safe operation
+//!
+//! There is no thread of its own: everything, callbacks included, happens
+//! inside `poll`. Use a watcher from one thread at a time.
 //!
 //! ## Example
 //!
@@ -31,18 +33,16 @@
 //!
 //! // In your main loop
 //! while (running) {
-//!     watcher.poll(); // Check for changes
+//!     _ = try watcher.poll(); // Check for changes
 //!     // ... rest of frame
 //! }
 //! ```
 
 const std = @import("std");
 
-/// Zig 0.16.0 compat: libc-based monotonic timestamp (ns)
+/// Zig 0.16.0 compat: monotonic timestamp (ns)
 fn nanoTimestamp() i128 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+    return std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).nanoseconds;
 }
 
 /// Zig 0.16.0 compat: get a global single-threaded Io instance
@@ -50,9 +50,9 @@ fn getIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
 const types = @import("../vk/types.zig");
-const builtin = @import("builtin");
 const loader = @import("../vk/loader.zig");
 const err = @import("../vk/error.zig");
+const validation = @import("validation.zig");
 
 /// Shader file metadata for change detection
 pub const ShaderFileInfo = struct {
@@ -76,7 +76,8 @@ pub const ShaderFileInfo = struct {
     }
 };
 
-/// Callback for shader change notifications
+/// Callback for shader change notifications, called from `ShaderWatcher.poll`.
+/// `path` is valid until the file is unwatched.
 pub const ChangeCallback = *const fn (path: []const u8, user_data: ?*anyopaque) void;
 
 /// Watch entry for a single shader file
@@ -155,12 +156,9 @@ pub const ShaderWatcher = struct {
             }
         }
 
-        // Get initial file info
-        const file_info = try self.getFileInfo(path, options.use_content_hash);
-
-        // Create owned copy of path
         const owned_path = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(owned_path);
+        const file_info = try self.getFileInfo(owned_path, options.use_content_hash);
 
         try self.entries.append(self.allocator, .{
             .path = owned_path,
@@ -196,36 +194,27 @@ pub const ShaderWatcher = struct {
 
         var changes: u32 = 0;
 
-        for (self.entries.items) |*entry| {
+        // By index, as a callback may watch or unwatch files.
+        var i: usize = 0;
+        while (i < self.entries.items.len) : (i += 1) {
+            const entry = &self.entries.items[i];
             if (!entry.active) continue;
 
-            // Try to get current file info
-            const current_info = self.getFileInfo(entry.path, entry.use_content_hash) catch |e| {
-                // File might be being written or temporarily unavailable
-                if (e == error.FileNotFound or e == error.AccessDenied) {
-                    if (builtin.mode == .Debug) {
-                        std.log.debug("FileWatcher: skipping '{s}' ({s})", .{
-                            entry.path,
-                            if (e == error.FileNotFound) "not found" else "access denied",
-                        });
-                    }
+            const current_info = self.getFileInfo(entry.path, entry.use_content_hash) catch |e| switch (e) {
+                // The file may be in the middle of being written or replaced.
+                error.FileNotFound, error.AccessDenied, error.EndOfStream => {
+                    std.log.debug("FileWatcher: skipping '{s}' ({s})", .{ entry.path, @errorName(e) });
                     continue;
-                }
-                return e;
+                },
+                else => return e,
             };
+            if (!entry.file_info.hasChanged(current_info)) continue;
 
-            if (entry.file_info.hasChanged(current_info)) {
-                // File has changed!
-                entry.file_info = current_info;
-                entry.reload_count += 1;
-                changes += 1;
-                self.total_changes += 1;
-
-                // Call callback if set
-                if (entry.on_change) |callback| {
-                    callback(entry.path, entry.user_data);
-                }
-            }
+            entry.file_info = current_info;
+            entry.reload_count += 1;
+            changes += 1;
+            self.total_changes += 1;
+            if (entry.on_change) |callback| callback(entry.path, entry.user_data);
         }
 
         return changes;
@@ -266,9 +255,7 @@ pub const ShaderWatcher = struct {
                 error.NoSpaceLeft => error.NoSpaceLeft,
                 error.SystemResources => error.SystemResources,
                 else => {
-                    if (builtin.mode == .Debug) {
-                        std.log.debug("FileWatcher.getFileInfo: {s} failed with {}", .{ path, e });
-                    }
+                    std.log.debug("FileWatcher.getFileInfo: {s} failed with {s}", .{ path, @errorName(e) });
                     return error.Unexpected;
                 },
             };
@@ -296,12 +283,15 @@ pub const ShaderWatcher = struct {
     }
 };
 
+/// Largest shader file that is loaded
+const max_shader_size = 100 * 1024 * 1024;
+
 /// Hot-reloadable shader module
 /// Combines a ShaderModule with automatic file watching
 pub const HotReloadShader = struct {
     /// Current shader module (owned)
     module: ?types.ShaderModule = null,
-    /// Path to the shader file
+    /// Path to the shader file (owned)
     path: []const u8,
     /// Device for shader creation
     device: types.Device,
@@ -311,11 +301,12 @@ pub const HotReloadShader = struct {
     allocator: std.mem.Allocator,
     /// File info for change detection
     file_info: ?ShaderFileInfo = null,
-    /// Number of successful reloads
+    /// Number of times the shader was loaded, the first time included
     reload_count: u32 = 0,
     /// Last reload error (if any)
-    last_error: ?err.Error = null,
-    /// Whether to use content hash for change detection (more reliable but slower)
+    last_error: ?anyerror = null,
+    /// Whether to compare the content as well, for file systems whose
+    /// modification times are too coarse. Reads the file at every check.
     use_content_hash: bool = false,
 
     const Self = @This();
@@ -327,114 +318,105 @@ pub const HotReloadShader = struct {
         dispatch: loader.DeviceDispatch,
         path: []const u8,
     ) !Self {
+        const owned_path = try allocator.dupe(u8, path);
+        errdefer allocator.free(owned_path);
         var self = Self{
-            .path = try allocator.dupe(u8, path),
+            .path = owned_path,
             .device = device,
             .dispatch = dispatch,
             .allocator = allocator,
         };
-        errdefer allocator.free(self.path);
-
-        // Load initial shader
         try self.reload();
-
         return self;
     }
 
     /// Destroy the shader and free resources
     pub fn deinit(self: *Self) void {
-        if (self.module) |mod| {
-            self.dispatch.vkDestroyShaderModule.?(self.device, mod, null);
-        }
+        if (self.module) |mod| self.dispatch.vkDestroyShaderModule.?(self.device, mod, null);
         self.allocator.free(self.path);
         self.* = undefined;
     }
 
-    /// Reload the shader from disk
+    /// Reload the shader from disk. On an error the old module stays. The old
+    /// module is destroyed at once, which pipelines made from it survive.
     pub fn reload(self: *Self) !void {
-        // Read shader file
-        const file = try std.Io.Dir.cwd().openFile(getIo(), self.path, .{});
-        defer file.close(getIo());
+        const loaded = try self.read();
+        defer self.allocator.free(loaded.code);
+        try self.replace(loaded);
+    }
 
-        const stat = try file.stat(getIo());
-        var rbuf: [4096]u8 = undefined;
-        var reader = file.reader(getIo(), &rbuf);
-        const code = try reader.interface.readAlloc(self.allocator, stat.size);
-        defer self.allocator.free(code);
-
-        // Validate SPIR-V magic number
-        if (code.len < 4) return err.Error.InvalidValue;
-
-        // Ensure proper 4-byte alignment for SPIR-V code (Vulkan requirement)
-        // readToEndAlloc may not guarantee alignment, so copy to aligned buffer if needed
-        const aligned_code = if (@intFromPtr(code.ptr) % 4 != 0) blk: {
-            const aligned = self.allocator.alignedAlloc(u8, 4, code.len) catch return err.Error.OutOfHostMemory;
-            @memcpy(aligned, code);
-            break :blk aligned;
-        } else code;
-        defer if (@intFromPtr(code.ptr) % 4 != 0) self.allocator.free(aligned_code);
-
-        const code_u32: [*]const u32 = @ptrCast(@alignCast(aligned_code.ptr));
-        if (code_u32[0] != 0x07230203) return err.Error.InvalidValue;
-
-        // Create new shader module
-        const create_info = types.ShaderModuleCreateInfo{
-            .code_size = code.len,
-            .p_code = code_u32,
+    /// Check if the shader file has changed and reload if necessary
+    /// Returns true if shader was reloaded. A file that is not there, as while
+    /// an editor replaces it, counts as unchanged. After a failed reload, the
+    /// next one waits for another change; see `last_error`.
+    pub fn checkAndReload(self: *Self) !bool {
+        if (!self.use_content_hash) {
+            const stat = std.Io.Dir.cwd().statFile(getIo(), self.path, .{}) catch |e| return ignoreMissing(e);
+            if (!self.hasChanged(self.describe(stat, null))) return false;
+        }
+        const loaded = self.read() catch |e| {
+            self.last_error = e;
+            return ignoreMissing(e);
         };
+        defer self.allocator.free(loaded.code);
+        if (!self.hasChanged(loaded.info)) return false;
+        self.replace(loaded) catch |e| {
+            self.last_error = e;
+            self.file_info = loaded.info;
+            return e;
+        };
+        return true;
+    }
 
+    fn ignoreMissing(e: anyerror) !bool {
+        return if (e == error.FileNotFound or e == error.AccessDenied) false else e;
+    }
+
+    fn hasChanged(self: *const Self, info: ShaderFileInfo) bool {
+        return if (self.file_info) |known| known.hasChanged(info) else true;
+    }
+
+    fn describe(self: *const Self, stat: std.Io.File.Stat, hash: ?u64) ShaderFileInfo {
+        return .{
+            .path = self.path,
+            .last_modified = stat.mtime.nanoseconds,
+            .size = stat.size,
+            .content_hash = hash,
+        };
+    }
+
+    const Loaded = struct { code: []align(@alignOf(u32)) const u8, info: ShaderFileInfo };
+
+    fn read(self: *const Self) !Loaded {
+        // Ask for the time first: a write in between then shows as a change.
+        const stat = try std.Io.Dir.cwd().statFile(getIo(), self.path, .{});
+        const code = try std.Io.Dir.cwd().readFileAllocOptions(
+            getIo(),
+            self.path,
+            self.allocator,
+            .limited(max_shader_size),
+            .of(u32),
+            null,
+        );
+        const hash = if (self.use_content_hash) std.hash.Wyhash.hash(0, code) else null;
+        return .{ .code = code, .info = self.describe(stat, hash) };
+    }
+
+    fn replace(self: *Self, loaded: Loaded) err.Error!void {
+        if (loaded.code.len % 4 != 0) return err.Error.InvalidSpirv;
+        const spirv = std.mem.bytesAsSlice(u32, loaded.code);
+        if (validation.validateSpirv(spirv) != .valid) return err.Error.InvalidSpirv;
+
+        const create_info = types.ShaderModuleCreateInfo{ .code_size = loaded.code.len, .p_code = spirv.ptr };
         var new_module: types.ShaderModule = undefined;
         const result = self.dispatch.vkCreateShaderModule.?(self.device, &create_info, null, &new_module);
         if (result != .success) return err.fromVkResult(result);
 
-        // Destroy old module and update
-        if (self.module) |old| {
-            self.dispatch.vkDestroyShaderModule.?(self.device, old, null);
-        }
+        if (self.module) |old| self.dispatch.vkDestroyShaderModule.?(self.device, old, null);
         self.module = new_module;
         self.reload_count += 1;
         self.last_error = null;
-
-        // Update file info with optional content hash
-        self.file_info = ShaderFileInfo{
-            .path = self.path,
-            .last_modified = stat.mtime.nanoseconds,
-            .size = stat.size,
-            .content_hash = if (self.use_content_hash) std.hash.Wyhash.hash(0, aligned_code) else null,
-        };
-    }
-
-    /// Check if the shader file has changed and reload if necessary
-    /// Returns true if shader was reloaded
-    pub fn checkAndReload(self: *Self) !bool {
-        const file = std.Io.Dir.cwd().openFile(getIo(), self.path, .{}) catch |e| {
-            return switch (e) {
-                error.FileNotFound => false,
-                error.AccessDenied => false,
-                else => error.Unexpected,
-            };
-        };
-        defer file.close(getIo());
-
-        const stat = try file.stat(getIo());
-        const current_info = ShaderFileInfo{
-            .path = self.path,
-            .last_modified = stat.mtime.nanoseconds,
-            .size = stat.size,
-        };
-
-        if (self.file_info) |fi| {
-            if (!fi.hasChanged(current_info)) {
-                return false; // No change
-            }
-        }
-
-        // File changed, reload
-        self.reload() catch |e| {
-            self.last_error = e;
-            return e;
-        };
-        return true;
+        self.file_info = loaded.info;
     }
 
     /// Get the current shader module handle
@@ -451,6 +433,10 @@ pub const HotReloadShader = struct {
 // =============================================================================
 // Tests
 // =============================================================================
+
+test {
+    _ = @import("hot_reload_test.zig");
+}
 
 test "ShaderFileInfo change detection" {
     const info1 = ShaderFileInfo{

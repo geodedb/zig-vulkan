@@ -8,11 +8,9 @@
 
 const std = @import("std");
 
-/// Zig 0.16.0 compat: libc-based monotonic timestamp (ns)
+/// Zig 0.16.0 compat: monotonic timestamp (ns)
 fn nanoTimestamp() i128 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+    return std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).nanoseconds;
 }
 fn getIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
@@ -182,14 +180,8 @@ pub const SourceLocation = struct {
     column: u32,
     fn_name: []const u8,
 
-    pub fn format(
-        self: SourceLocation,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
+    /// Print the location; use `{f}`.
+    pub fn format(self: SourceLocation, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print("{s}:{d}:{d} in {s}", .{
             self.file,
             self.line,
@@ -198,7 +190,18 @@ pub const SourceLocation = struct {
         });
     }
 
-    /// Get the current source location
+    /// The location that `@src()` gave, for example `SourceLocation.from(@src())`.
+    pub fn from(src: std.builtin.SourceLocation) SourceLocation {
+        return .{
+            .file = src.file,
+            .line = src.line,
+            .column = src.column,
+            .fn_name = src.fn_name,
+        };
+    }
+
+    /// The location of this function, not of its caller, which Zig does not
+    /// reveal to a callee. Use `from(@src())` for the place of an error.
     pub fn here() SourceLocation {
         return .{
             .file = @src().file,
@@ -256,16 +259,16 @@ pub const ErrorContext = struct {
         };
     }
 
-    /// Format the error context for display
-    pub fn format(
-        self: ErrorContext,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
+    /// A copy with the location of the caller: `context.at(@src())`. The
+    /// constructors cannot see it themselves.
+    pub fn at(self: ErrorContext, src: std.builtin.SourceLocation) ErrorContext {
+        var located = self;
+        located.location = .from(src);
+        return located;
+    }
 
+    /// Print the error context over several lines; use `{f}`.
+    pub fn format(self: ErrorContext, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         // Error type and message
         try writer.print("Error: {s}\n", .{describe(self.code)});
         try writer.print("  Message: {s}\n", .{self.message});
@@ -277,17 +280,21 @@ pub const ErrorContext = struct {
 
         // VkResult if available
         if (self.vk_result) |vk| {
-            try writer.print("  VkResult: {s}\n", .{@tagName(vk)});
+            if (std.enums.tagName(types.Result, vk)) |name| {
+                try writer.print("  VkResult: {s}\n", .{name});
+            } else {
+                try writer.print("  VkResult: {d}\n", .{@intFromEnum(vk)});
+            }
         }
 
         // Location
-        try writer.print("  Location: {}\n", .{self.location});
+        try writer.print("  Location: {f}\n", .{self.location});
     }
 
     /// Get a single-line summary
     pub fn summary(self: ErrorContext, buf: []u8) []const u8 {
         return std.fmt.bufPrint(buf, "{s}: {s} at {s}:{d}", .{
-            @tagName(self.code),
+            @errorName(self.code),
             self.message,
             self.location.file,
             self.location.line,
@@ -328,7 +335,7 @@ pub const ErrorTrace = struct {
     }
 
     /// Print the full trace
-    pub fn print(self: ErrorTrace, writer: anytype) !void {
+    pub fn print(self: ErrorTrace, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         if (self.count == 0) {
             try writer.writeAll("(no errors)\n");
             return;
@@ -338,7 +345,7 @@ pub const ErrorTrace = struct {
         var i: u8 = self.count;
         while (i > 0) {
             i -= 1;
-            try writer.print("  [{d}] {}\n", .{ i, self.contexts[i] });
+            try writer.print("  [{d}] {f}\n", .{ i, self.contexts[i] });
         }
     }
 };
@@ -355,7 +362,8 @@ pub const ErrorLog = struct {
     mutex: std.Io.Mutex,
 
     var instance: ErrorLog = .{
-        .traces = undefined,
+        // A caller may log or read before the first beginTrace.
+        .traces = @splat(.{ .contexts = undefined, .count = 0 }),
         .current = 0,
         .enabled = true,
         .mutex = std.Io.Mutex.init,
@@ -513,6 +521,46 @@ test "ErrorContext creation and formatting" {
     const ctx = ErrorContext.from(Error.OutOfDeviceMemory, "Test error", "Some details");
     try std.testing.expect(ctx.code == Error.OutOfDeviceMemory);
     try std.testing.expect(ctx.message.len > 0);
+}
+
+test "ENG-8270 error context prints its message, result and location" {
+    var buf: [512]u8 = undefined;
+    const src = @src();
+    const known = ErrorContext.fromVk(.error_device_lost, "submit failed", "queue 0").at(src);
+    const text = try std.fmt.bufPrint(&buf, "{f}", .{known});
+    var line_buf: [128]u8 = undefined;
+    const location = try std.fmt.bufPrint(&line_buf, "{s}:{d}:{d} in {s}", .{ src.file, src.line, src.column, src.fn_name });
+    for ([_][]const u8{ "Device has been lost", "submit failed", "queue 0", "error_device_lost", location }) |part| {
+        try std.testing.expect(std.mem.indexOf(u8, text, part) != null);
+    }
+
+    // A driver may return a code that this package has no name for.
+    const unknown = ErrorContext.fromVk(@enumFromInt(-1000299000), "encode", null);
+    try std.testing.expect(std.mem.indexOf(u8, try std.fmt.bufPrint(&buf, "{f}", .{unknown}), "-1000299000") != null);
+}
+
+test "ENG-8270 error summary names the error" {
+    var buf: [128]u8 = undefined;
+    const src = @src();
+    const summary = ErrorContext.from(Error.Timeout, "fence", null).at(src).summary(&buf);
+    try std.testing.expect(std.mem.startsWith(u8, summary, "Timeout: fence at "));
+    var tiny: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("[error formatting failed]", ErrorContext.from(Error.Timeout, "fence", null).summary(&tiny));
+}
+
+test "ENG-8270 error trace prints the latest error first" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var trace = ErrorTrace.init();
+    try trace.print(&out.writer);
+    try std.testing.expectEqualStrings("(no errors)\n", out.written());
+
+    trace.push(.from(Error.DeviceLost, "root", null));
+    trace.push(.from(Error.Timeout, "later", null));
+    out.clearRetainingCapacity();
+    try trace.print(&out.writer);
+    const later = std.mem.indexOf(u8, out.written(), "later").?;
+    try std.testing.expect(later < std.mem.indexOf(u8, out.written(), "root").?);
 }
 
 test "ErrorTrace operations" {

@@ -23,7 +23,6 @@ pub fn main() !void {
     // Create context
     var ctx = vulkan.Context.init(allocator, .{
         .app_name = "compute_graph_example",
-        .enable_validation = true,
     }) catch |e| {
         std.debug.print("Failed to create context: {s}\n", .{vulkan.vk.describe(e)});
         return;
@@ -142,11 +141,10 @@ pub fn main() !void {
 
     // Print execution order
     std.debug.print("\nExecution Order (by level):\n", .{});
-    var buf = std.ArrayList(u8).init(allocator);
-    defer buf.deinit();
-
-    try graph.debugPrint(buf.writer());
-    std.debug.print("{s}\n", .{buf.items});
+    var text = std.Io.Writer.Allocating.init(allocator);
+    defer text.deinit();
+    try graph.debugPrint(&text.writer);
+    std.debug.print("{s}\n", .{text.written()});
 
     std.debug.print("Key Insight: Q/K/V projections run in parallel (level 2)\n", .{});
     std.debug.print("Automatic barrier insertion ensures correctness.\n", .{});

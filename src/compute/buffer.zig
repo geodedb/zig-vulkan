@@ -18,7 +18,7 @@
 //! - `storage`: GPU read/write, device-local memory
 //! - `uniform`: Constant data, host-visible for updates
 //! - `staging`: CPU to GPU transfers, host-visible
-//! - `readback`: GPU to CPU transfers, host-cached
+//! - `readback`: GPU to CPU transfers, host-cached if available, else host-coherent
 //!
 //! ## Thread Safety
 //!
@@ -85,6 +85,8 @@ pub const Buffer = struct {
     usage: BufferUsage,
     device: types.Device,
     dispatch: loader.DeviceDispatch,
+    /// Unit of flush and invalidate ranges. 256 is the largest value Vulkan allows.
+    non_coherent_atom_size: u64 = 256,
 
     const Self = @This();
 
@@ -166,6 +168,7 @@ pub const Buffer = struct {
             .usage = usage,
             .device = ctx.device,
             .dispatch = ctx.device_dispatch,
+            .non_coherent_atom_size = @max(ctx.device_properties.limits.non_coherent_atom_size, 1),
         };
     }
 
@@ -194,11 +197,15 @@ pub const Buffer = struct {
     }
 
     /// Get mapped memory pointer (if available)
+    ///
+    /// Access through this pointer is not synchronized: when `requiresFlush()`,
+    /// which readback buffers can be, call `invalidate` before reading what the
+    /// device wrote and `flush` after writing.
     pub fn getMappedPtr(self: Self) ?[*]u8 {
         return if (self.memory.mapped_ptr) |ptr| @ptrCast(ptr) else null;
     }
 
-    /// Write data to the buffer (requires host-visible memory)
+    /// Write data to the buffer (requires host-visible memory) and flush it
     ///
     /// ## Errors
     /// - `InvalidArgument`: Data too large for buffer
@@ -216,9 +223,10 @@ pub const Buffer = struct {
 
         const ptr = self.getMappedPtr() orelse return err.Error.MemoryMapFailed;
         @memcpy(ptr[0..data.len], data);
+        try self.flush(0, data.len);
     }
 
-    /// Write typed data to the buffer
+    /// Write typed data to the buffer and flush it
     ///
     /// ## Errors
     /// - `InvalidArgument`: Data too large for buffer or size overflow
@@ -244,9 +252,11 @@ pub const Buffer = struct {
         }
         const typed_ptr: [*]T = @ptrCast(@alignCast(ptr));
         @memcpy(typed_ptr[0..data.len], data);
+        try self.flush(0, byte_size);
     }
 
-    /// Read data from the buffer (requires host-visible memory)
+    /// Read data from the buffer (requires host-visible memory), as last written
+    /// by the device. The device must have finished, with a barrier to host reads.
     ///
     /// ## Errors
     /// - `InvalidArgument`: Destination too large for buffer
@@ -263,10 +273,11 @@ pub const Buffer = struct {
         }
 
         const ptr = self.getMappedPtr() orelse return err.Error.MemoryMapFailed;
+        try self.invalidate(0, dest.len);
         @memcpy(dest, ptr[0..dest.len]);
     }
 
-    /// Read typed data from the buffer
+    /// Read typed data from the buffer; see `read`
     ///
     /// ## Errors
     /// - `InvalidArgument`: Destination too large for buffer or size overflow
@@ -291,6 +302,7 @@ pub const Buffer = struct {
             return err.Error.InvalidArgument;
         }
         const typed_ptr: [*]const T = @ptrCast(@alignCast(ptr));
+        try self.invalidate(0, byte_size);
         @memcpy(dest, typed_ptr[0..dest.len]);
     }
 
@@ -305,19 +317,27 @@ pub const Buffer = struct {
 
     /// Flush writes to make them visible to the device
     ///
-    /// Required for non-coherent memory after CPU writes before GPU reads.
-    /// For coherent memory (most staging/readback buffers), this is a no-op.
+    /// Only needed after writing through `getMappedPtr`. A no-op for coherent
+    /// memory. The range may have any alignment and may end past the buffer.
     pub fn flush(self: Self, offset: u64, size: u64) err.Error!void {
-        if (!self.memory.requires_flush) return;
-
-        const flush_range = types.MappedMemoryRange{
-            .memory = self.memory.memory,
-            .offset = offset,
-            .size = size,
-        };
-
-        const result = self.dispatch.vkFlushMappedMemoryRanges.?(self.device, 1, @ptrCast(&flush_range));
+        const range = try self.mappedRange(offset, size) orelse return;
+        const result = self.dispatch.vkFlushMappedMemoryRanges.?(self.device, 1, @ptrCast(&range));
         if (result != .success) return err.fromVkResult(result);
+    }
+
+    /// The memory range that covers part of the buffer, in the units Vulkan
+    /// asks for, or null if there is nothing to flush or invalidate.
+    fn mappedRange(self: Self, offset: u64, size: u64) err.Error!?types.MappedMemoryRange {
+        if (!self.memory.requires_flush or size == 0) return null;
+        if (offset >= self.memory.size) return err.Error.InvalidArgument;
+
+        const start = offset - offset % self.non_coherent_atom_size;
+        // A range may be shorter than a whole unit only at the end of the memory.
+        const rounded_size = if (size == types.WHOLE_SIZE) size else blk: {
+            const end = mem_alloc.Alignment.alignUpChecked(offset +| size, self.non_coherent_atom_size) orelse self.memory.size;
+            break :blk @min(end, self.memory.size) - start;
+        };
+        return .{ .memory = self.memory.memory, .offset = start, .size = rounded_size };
     }
 
     /// Flush the entire buffer
@@ -327,18 +347,13 @@ pub const Buffer = struct {
 
     /// Invalidate reads to get latest data from device
     ///
-    /// Required for non-coherent memory after GPU writes before CPU reads.
-    /// For coherent memory (most staging/readback buffers), this is a no-op.
+    /// Only needed before reading through `getMappedPtr`. A no-op for coherent
+    /// memory. The range may have any alignment and may end past the buffer.
+    /// Flush host writes in the same `nonCoherentAtomSize` units first, as they
+    /// are lost otherwise.
     pub fn invalidate(self: Self, offset: u64, size: u64) err.Error!void {
-        if (!self.memory.requires_flush) return;
-
-        const invalidate_range = types.MappedMemoryRange{
-            .memory = self.memory.memory,
-            .offset = offset,
-            .size = size,
-        };
-
-        const result = self.dispatch.vkInvalidateMappedMemoryRanges.?(self.device, 1, @ptrCast(&invalidate_range));
+        const range = try self.mappedRange(offset, size) orelse return;
+        const result = self.dispatch.vkInvalidateMappedMemoryRanges.?(self.device, 1, @ptrCast(&range));
         if (result != .success) return err.fromVkResult(result);
     }
 
@@ -412,7 +427,7 @@ pub const Transfer = struct {
             cmd,
             src_stage,
             dst_stage,
-            0,
+            .{},
             0,
             null,
             1,
@@ -494,7 +509,8 @@ pub const Transfer = struct {
 /// Get Vulkan buffer usage flags for a usage pattern
 fn getVkUsage(usage: BufferUsage) types.BufferUsageFlags {
     return switch (usage) {
-        .storage => .{ .storage_buffer = true, .transfer_src = true, .transfer_dst = true },
+        // Also for the arguments of an indirect dispatch, which shaders may write.
+        .storage => .{ .storage_buffer = true, .indirect_buffer = true, .transfer_src = true, .transfer_dst = true },
         .uniform => .{ .uniform_buffer = true, .transfer_dst = true },
         .staging => .{ .transfer_src = true },
         .readback => .{ .transfer_dst = true },
@@ -518,6 +534,7 @@ fn getMemUsage(usage: BufferUsage) mem_alloc.MemoryUsage {
 test "getVkUsage returns correct flags" {
     const storage = getVkUsage(.storage);
     try std.testing.expect(storage.storage_buffer);
+    try std.testing.expect(storage.indirect_buffer);
     try std.testing.expect(storage.transfer_src);
     try std.testing.expect(storage.transfer_dst);
 
@@ -820,7 +837,7 @@ pub const PooledTransfer = struct {
             cmd,
             src_stage,
             dst_stage,
-            0,
+            .{},
             0,
             null,
             1,
@@ -843,4 +860,87 @@ test "PooledBuffer usage" {
     _ = PooledBuffer.writeSlice;
     _ = PooledBuffer.readSlice;
     _ = PooledBuffer.isHostVisible;
+}
+
+const fake = @import("../testing/fake_driver.zig");
+
+/// A buffer in cached memory that is not coherent. The fake driver gives it
+/// 4096 bytes and a nonCoherentAtomSize of 64.
+fn testNonCoherentBuffer(ctx: *Context) !Buffer {
+    fake.reset(.{});
+    ctx.* = fake.bufferContext(std.testing.allocator, fake.memoryProperties(&.{
+        .{ .host_visible = true, .host_coherent = true },
+        .{ .host_visible = true, .host_cached = true },
+    }));
+    const buffer = try Buffer.init(ctx, 1000, .readback);
+    std.debug.assert(buffer.requiresFlush());
+    @memset(buffer.getMappedPtr().?[0..4096], 0);
+    return buffer;
+}
+
+test "ENG-8108 Buffer reads see what the device wrote" {
+    var ctx: Context = undefined;
+    var buffer = try testNonCoherentBuffer(&ctx);
+    defer ctx.gpu_allocator.deinit();
+    defer buffer.deinit(&ctx);
+
+    fake.state.device_byte = 0xa5;
+    var bytes: [100]u8 = undefined;
+    try buffer.read(&bytes);
+    try std.testing.expectEqualSlices(u8, &@as([100]u8, @splat(0xa5)), &bytes);
+    try std.testing.expectEqual(@as(u64, 0), fake.state.invalidated.?.offset);
+    try std.testing.expectEqual(@as(u64, 128), fake.state.invalidated.?.size);
+
+    fake.state.device_byte = 0x5a;
+    var words: [3]u32 = undefined;
+    try buffer.readSlice(u32, &words);
+    try std.testing.expectEqualSlices(u32, &.{ 0x5a5a5a5a, 0x5a5a5a5a, 0x5a5a5a5a }, &words);
+}
+
+test "ENG-8108 Buffer writes reach the device" {
+    var ctx: Context = undefined;
+    var buffer = try testNonCoherentBuffer(&ctx);
+    defer ctx.gpu_allocator.deinit();
+    defer buffer.deinit(&ctx);
+    // Staging memory is always coherent today, so change the usage by hand.
+    buffer.usage = .staging;
+
+    try buffer.write(&@as([65]u8, @splat(7)));
+    try std.testing.expectEqual(@as(u64, 128), fake.state.flushed.?.size);
+    try std.testing.expectEqual(@as(u8, 7), fake.state.flushed_byte);
+    fake.state.flushed = null;
+    try buffer.writeSlice(u16, &.{0x0909});
+    try std.testing.expectEqual(@as(u64, 64), fake.state.flushed.?.size);
+    try std.testing.expectEqual(@as(u8, 9), fake.state.flushed_byte);
+}
+
+test "ENG-8108 flush and invalidate ranges follow nonCoherentAtomSize" {
+    var ctx: Context = undefined;
+    var buffer = try testNonCoherentBuffer(&ctx);
+    defer ctx.gpu_allocator.deinit();
+    defer buffer.deinit(&ctx);
+    const whole = types.WHOLE_SIZE;
+    const cases = [_]struct { offset: u64, size: u64, expected: [2]u64 }{
+        .{ .offset = 0, .size = whole, .expected = .{ 0, whole } },
+        .{ .offset = 100, .size = whole, .expected = .{ 64, whole } },
+        .{ .offset = 0, .size = 64, .expected = .{ 0, 64 } },
+        .{ .offset = 100, .size = 30, .expected = .{ 64, 128 } },
+        // Rounded past the end of the memory.
+        .{ .offset = 960, .size = 40, .expected = .{ 960, 64 } },
+        .{ .offset = 4090, .size = 6, .expected = .{ 4032, 64 } },
+        .{ .offset = 4090, .size = 100, .expected = .{ 4032, 64 } },
+    };
+    for (cases) |case| {
+        try buffer.flush(case.offset, case.size);
+        try buffer.invalidate(case.offset, case.size);
+        for ([_]types.MappedMemoryRange{ fake.state.flushed.?, fake.state.invalidated.? }) |range| {
+            try std.testing.expectEqual(case.expected, [2]u64{ range.offset, range.size });
+        }
+    }
+
+    // Nothing to do, and nothing that Vulkan accepts.
+    fake.state.flushed = null;
+    try buffer.flush(10, 0);
+    try std.testing.expectError(err.Error.InvalidArgument, buffer.flush(4096, 1));
+    try std.testing.expectEqual(@as(?types.MappedMemoryRange, null), fake.state.flushed);
 }

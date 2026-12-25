@@ -4,34 +4,30 @@
 //! GPU Compute Profiling
 //!
 //! High-level profiling utilities for compute shaders including:
-//! - Performance counters (VK_KHR_performance_query)
 //! - Timestamp-based profiling with statistical analysis
+//! - Compute shader invocation counts
 //! - Bandwidth and throughput calculations
 //! - Multi-dispatch profiling sessions
 //!
 //! ## Example
 //!
 //! ```zig
-//! const vulkan = @import("vulkan");
-//!
-//! // Create a profiler
-//! var profiler = try vulkan.ComputeProfiler.init(&ctx, allocator, .{
-//!     .enable_timestamps = true,
-//!     .enable_statistics = true,
-//! });
+//! // enable_statistics needs a context with this feature
+//! var ctx = try vulkan.Context.init(allocator, .{ .features = .{ .pipeline_statistics = true } });
+//! var profiler = try vulkan.ComputeProfiler.init(&ctx, allocator, .{ .enable_statistics = true });
 //! defer profiler.deinit();
 //!
-//! // Profile a dispatch
+//! // While recording a command buffer
+//! profiler.reset(cmd);
 //! profiler.beginRegion(cmd, "matrix_multiply");
 //! dispatcher.dispatch1D(cmd, pipeline, element_count, descriptor_set);
 //! profiler.endRegion(cmd, "matrix_multiply");
 //!
 //! // After submission and wait
-//! const results = try profiler.getResults(allocator);
+//! const results = try profiler.getResults();
 //! defer allocator.free(results);
-//!
 //! for (results) |result| {
-//!     std.debug.print("{s}: {d:.2} ms\n", .{result.name, result.duration_ms});
+//!     std.debug.print("{s}: {d:.2} ms\n", .{ result.name, result.duration_ms });
 //! }
 //! ```
 
@@ -50,18 +46,16 @@ pub const ProfilerOptions = struct {
     enable_statistics: bool = false,
     /// Maximum number of regions to track
     max_regions: u32 = 64,
-    /// Include memory bandwidth estimates
-    estimate_bandwidth: bool = false,
 };
 
 /// A single profiled region
 pub const ProfileRegion = struct {
     /// Region name
     name: []const u8,
-    /// Start timestamp index
-    start_query: u32,
-    /// End timestamp index
-    end_query: u32,
+    /// Whether this region has a statistics query
+    has_statistics: bool = false,
+    /// Whether its duration is in the history
+    in_history: bool = false,
     /// Whether this region has been completed
     completed: bool = false,
     /// Optional memory transfer size for bandwidth calculation
@@ -72,9 +66,9 @@ pub const ProfileRegion = struct {
 
 /// Profiling result for a single region
 pub const ProfileResult = struct {
-    /// Region name
+    /// Region name, valid until the next `ComputeProfiler.reset`
     name: []const u8,
-    /// Duration in nanoseconds
+    /// Duration in nanoseconds, 0 without timestamps
     duration_ns: u64,
     /// Duration in milliseconds
     duration_ms: f64,
@@ -120,94 +114,70 @@ pub const ProfileStats = struct {
 };
 
 /// Compute shader profiler
+///
+/// Regions may nest. A device counts for one statistics query at a time, so
+/// only the outer region of a nest has statistics.
 pub const ComputeProfiler = struct {
     ctx: *Context,
     allocator: std.mem.Allocator,
     options: ProfilerOptions,
 
-    /// Timestamp query pool
+    /// Timestamp query pool; region i uses queries 2i and 2i + 1
     timestamp_pool: ?command.TimestampQuery = null,
-    /// Statistics query pool
+    /// Statistics query pool; region i uses query i
     stats_pool: ?command.PipelineStatisticsQuery = null,
 
-    /// Tracked regions
-    regions: std.ArrayListUnmanaged(ProfileRegion),
-    /// Region name storage (owned strings)
-    region_names: std.ArrayListUnmanaged([]const u8),
-    /// Current query index
-    current_query: u32 = 0,
-    /// Current statistics query index
-    current_stats_query: u32 = 0,
+    /// Tracked regions, which own their names
+    regions: std.ArrayListUnmanaged(ProfileRegion) = .empty,
 
-    /// Historical data for statistics
-    history: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(u64)),
+    /// Historical data for statistics, owns its keys
+    history: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(u64)) = .empty,
 
     const Self = @This();
 
-    /// Initialize a new profiler
-    pub fn init(ctx: *Context, allocator: std.mem.Allocator, options: ProfilerOptions) !Self {
-        var self = Self{
-            .ctx = ctx,
-            .allocator = allocator,
-            .options = options,
-            .regions = .{},
-            .region_names = .{},
-            .history = .{},
-        };
-
+    /// Initialize a new profiler. Statistics need a context with
+    /// `Options.features.pipeline_statistics`.
+    pub fn init(ctx: *Context, allocator: std.mem.Allocator, options: ProfilerOptions) err.Error!Self {
+        if (options.max_regions == 0 or options.max_regions > std.math.maxInt(u32) / 2) return err.Error.InvalidArgument;
+        var self = Self{ .ctx = ctx, .allocator = allocator, .options = options };
+        errdefer self.deinit();
+        self.regions.ensureTotalCapacityPrecise(allocator, options.max_regions) catch return err.Error.OutOfHostMemory;
         if (options.enable_timestamps) {
             self.timestamp_pool = try command.TimestampQuery.init(ctx, options.max_regions * 2);
         }
-
         if (options.enable_statistics) {
-            self.stats_pool = try command.PipelineStatisticsQuery.init(
-                ctx,
-                options.max_regions,
-                command.PipelineStatisticsFlags.computeOnly(),
-            );
+            self.stats_pool = try command.PipelineStatisticsQuery.init(ctx, options.max_regions, .computeOnly());
         }
-
         return self;
     }
 
     /// Deinitialize the profiler
     pub fn deinit(self: *Self) void {
-        if (self.timestamp_pool) |*pool| {
-            pool.deinit();
-        }
-        if (self.stats_pool) |*pool| {
-            pool.deinit();
-        }
-
-        // Free region names
-        for (self.region_names.items) |name| {
-            self.allocator.free(name);
-        }
-        self.region_names.deinit(self.allocator);
+        if (self.timestamp_pool) |*pool| pool.deinit();
+        if (self.stats_pool) |*pool| pool.deinit();
+        self.clearRegions();
         self.regions.deinit(self.allocator);
 
-        // Free history
-        var history_iter = self.history.valueIterator();
-        while (history_iter.next()) |list| {
-            list.deinit(self.allocator);
+        var history_iter = self.history.iterator();
+        while (history_iter.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            entry.value_ptr.deinit(self.allocator);
         }
         self.history.deinit(self.allocator);
-
         self.* = undefined;
     }
 
-    /// Reset for a new frame/iteration
+    /// Record the reset that has to come before the first region, and before
+    /// each new iteration. Must be outside of any region.
     pub fn reset(self: *Self, cmd: types.CommandBuffer) void {
-        self.current_query = 0;
-        self.current_stats_query = 0;
-        self.regions.clearRetainingCapacity();
+        self.clearRegions();
+        if (self.timestamp_pool) |pool| pool.reset(cmd, 0, self.options.max_regions * 2);
+        if (self.stats_pool) |pool| pool.reset(cmd, 0, self.options.max_regions);
+    }
 
-        if (self.timestamp_pool) |pool| {
-            pool.reset(cmd, 0, self.options.max_regions * 2);
-        }
-        if (self.stats_pool) |pool| {
-            pool.reset(cmd, 0, self.options.max_regions);
-        }
+    fn clearRegions(self: *Self) void {
+        for (self.regions.items) |region| self.allocator.free(region.name);
+        self.regions.clearRetainingCapacity();
     }
 
     /// Begin a profiled region
@@ -215,7 +185,8 @@ pub const ComputeProfiler = struct {
         self.beginRegionWithInfo(cmd, name, 0, 0);
     }
 
-    /// Begin a profiled region with additional info
+    /// Begin a profiled region with additional info. Beyond
+    /// `ProfilerOptions.max_regions` it only logs a warning.
     pub fn beginRegionWithInfo(
         self: *Self,
         cmd: types.CommandBuffer,
@@ -223,132 +194,99 @@ pub const ComputeProfiler = struct {
         bytes_transferred: u64,
         work_items: u64,
     ) void {
-        if (self.current_query >= self.options.max_regions * 2) return;
-
-        const start_query = self.current_query;
-
-        if (self.timestamp_pool) |pool| {
-            pool.writeTimestamp(cmd, .{ .compute_shader = true }, start_query);
-            self.current_query += 1;
+        const index: u32 = @intCast(self.regions.items.len);
+        if (index >= self.options.max_regions) {
+            std.log.warn("ComputeProfiler: no room for region '{s}'", .{name});
+            return;
         }
-
-        if (self.stats_pool) |pool| {
-            pool.begin(cmd, self.current_stats_query);
-        }
-
-        // Store owned copy of name
-        const owned_name = self.allocator.dupe(u8, name) catch |e| {
-            std.log.warn("GpuProfiler: failed to duplicate region name '{s}': {s}", .{ name, @errorName(e) });
+        const owned_name = self.allocator.dupe(u8, name) catch {
+            std.log.warn("ComputeProfiler: no memory for region '{s}'", .{name});
             return;
         };
-        self.region_names.append(self.allocator, owned_name) catch |e| {
-            std.log.warn("GpuProfiler: failed to append region name '{s}': {s}", .{ name, @errorName(e) });
-            self.allocator.free(owned_name);
-            return;
-        };
-
-        self.regions.append(self.allocator, .{
+        const is_outer = for (self.regions.items) |region| {
+            if (!region.completed) break false;
+        } else true;
+        self.regions.appendAssumeCapacity(.{
             .name = owned_name,
-            .start_query = start_query,
-            .end_query = 0,
+            .has_statistics = is_outer and self.stats_pool != null,
             .bytes_transferred = bytes_transferred,
             .work_items = work_items,
-        }) catch |e| {
-            std.log.warn("GpuProfiler: failed to record profiling region '{s}': {s}", .{ name, @errorName(e) });
-            // Free the name we just duplicated since we couldn't record the region
-            self.allocator.free(owned_name);
-            _ = self.region_names.pop();
+        });
+        // Once everything before has finished, whatever stage it used.
+        if (self.timestamp_pool) |pool| pool.writeTimestamp(cmd, .{ .bottom_of_pipe = true }, index * 2);
+        if (self.regions.items[index].has_statistics) self.stats_pool.?.begin(cmd, index);
+    }
+
+    /// End the region of this name that began last
+    pub fn endRegion(self: *Self, cmd: types.CommandBuffer, name: []const u8) void {
+        var index = self.regions.items.len;
+        while (index > 0) {
+            index -= 1;
+            const region = &self.regions.items[index];
+            if (region.completed or !std.mem.eql(u8, region.name, name)) continue;
+            if (region.has_statistics) self.stats_pool.?.end(cmd, @intCast(index));
+            if (self.timestamp_pool) |pool| pool.writeTimestamp(cmd, .{ .bottom_of_pipe = true }, @intCast(index * 2 + 1));
+            region.completed = true;
             return;
+        }
+        std.log.warn("ComputeProfiler: region '{s}' was not begun", .{name});
+    }
+
+    /// Get the results of all completed regions, in the order in which they
+    /// began. Call this after the device has finished the commands, or it
+    /// waits, forever if they were never submitted. The caller frees the slice
+    /// with the profiler's allocator.
+    pub fn getResults(self: *Self) err.Error![]ProfileResult {
+        var results: std.ArrayListUnmanaged(ProfileResult) = .empty;
+        errdefer results.deinit(self.allocator);
+        for (self.regions.items, 0..) |*region, i| {
+            if (!region.completed) continue;
+            const result = try self.regionResult(region.*, @intCast(i));
+            results.append(self.allocator, result) catch return err.Error.OutOfHostMemory;
+            if (self.timestamp_pool != null and !region.in_history) {
+                try self.updateHistory(region.name, result.duration_ns);
+                region.in_history = true;
+            }
+        }
+        return results.toOwnedSlice(self.allocator) catch err.Error.OutOfHostMemory;
+    }
+
+    fn regionResult(self: *Self, region: ProfileRegion, index: u32) err.Error!ProfileResult {
+        const elapsed = if (self.timestamp_pool) |pool|
+            try pool.getElapsedNs(self.allocator, index * 2, index * 2 + 1)
+        else
+            0;
+        return .{
+            .name = region.name,
+            .duration_ns = elapsed,
+            .duration_ms = @as(f64, @floatFromInt(elapsed)) / 1_000_000.0,
+            // Bytes per nanosecond are gigabytes per second.
+            .bandwidth_gbps = perNanosecond(region.bytes_transferred, elapsed),
+            .throughput = if (perNanosecond(region.work_items, elapsed)) |rate| rate * std.time.ns_per_s else null,
+            .statistics = if (region.has_statistics) try self.stats_pool.?.getStatistics(self.allocator, index) else null,
         };
     }
 
-    /// End the current profiled region
-    pub fn endRegion(self: *Self, cmd: types.CommandBuffer, name: []const u8) void {
-        // Find the matching region
-        for (self.regions.items) |*region| {
-            if (!region.completed and std.mem.eql(u8, region.name, name)) {
-                if (self.timestamp_pool) |pool| {
-                    pool.writeTimestamp(cmd, .{ .compute_shader = true }, self.current_query);
-                    region.end_query = self.current_query;
-                    self.current_query += 1;
-                }
-
-                if (self.stats_pool) |pool| {
-                    pool.end(cmd, self.current_stats_query);
-                    self.current_stats_query += 1;
-                }
-
-                region.completed = true;
-                return;
-            }
-        }
+    fn perNanosecond(amount: u64, elapsed_ns: u64) ?f64 {
+        if (amount == 0 or elapsed_ns == 0) return null;
+        return @as(f64, @floatFromInt(amount)) / @as(f64, @floatFromInt(elapsed_ns));
     }
 
-    /// Get profiling results (call after GPU work is complete)
-    pub fn getResults(self: *Self) ![]ProfileResult {
-        var results = try self.allocator.alloc(ProfileResult, self.regions.items.len);
-        errdefer self.allocator.free(results);
-
-        var valid_count: usize = 0;
-
-        for (self.regions.items, 0..) |region, i| {
-            if (!region.completed) continue;
-
-            if (self.timestamp_pool) |pool| {
-                const elapsed = pool.getElapsedNs(self.allocator, region.start_query, region.end_query) catch continue;
-
-                var result = ProfileResult{
-                    .name = region.name,
-                    .duration_ns = elapsed,
-                    .duration_ms = @as(f64, @floatFromInt(elapsed)) / 1_000_000.0,
-                };
-
-                // Calculate bandwidth if data was provided
-                if (region.bytes_transferred > 0 and elapsed > 0) {
-                    const bytes_per_second = @as(f64, @floatFromInt(region.bytes_transferred)) /
-                        (@as(f64, @floatFromInt(elapsed)) / 1_000_000_000.0);
-                    result.bandwidth_gbps = bytes_per_second / (1024 * 1024 * 1024);
-                }
-
-                // Calculate throughput if work items were provided
-                if (region.work_items > 0 and elapsed > 0) {
-                    result.throughput = @as(f64, @floatFromInt(region.work_items)) /
-                        (@as(f64, @floatFromInt(elapsed)) / 1_000_000_000.0);
-                }
-
-                // Get statistics if available
-                if (self.stats_pool) |stats_pool| {
-                    result.statistics = stats_pool.getStatistics(self.allocator, @intCast(i)) catch null;
-                }
-
-                // Update history for statistical analysis
-                self.updateHistory(region.name, elapsed) catch |e| {
-                    std.log.debug("GpuProfiler: updateHistory failed for {s}: {s}", .{ region.name, @errorName(e) });
-                };
-
-                results[valid_count] = result;
-                valid_count += 1;
-            }
-        }
-
-        // Resize to actual count
-        if (valid_count < results.len) {
-            results = self.allocator.realloc(results, valid_count) catch results[0..valid_count];
-        }
-
-        return results[0..valid_count];
+    fn updateHistory(self: *Self, name: []const u8, duration_ns: u64) err.Error!void {
+        self.appendHistory(name, duration_ns) catch return err.Error.OutOfHostMemory;
     }
 
-    /// Update history for a region
-    fn updateHistory(self: *Self, name: []const u8, duration_ns: u64) !void {
-        const result = self.history.getOrPut(self.allocator, name) catch return;
-        if (!result.found_existing) {
-            result.value_ptr.* = .{};
-        }
-        try result.value_ptr.append(self.allocator, duration_ns);
+    fn appendHistory(self: *Self, name: []const u8, duration_ns: u64) std.mem.Allocator.Error!void {
+        if (self.history.getPtr(name)) |samples| return samples.append(self.allocator, duration_ns);
+        try self.history.ensureUnusedCapacity(self.allocator, 1);
+        const key = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(key);
+        var samples: std.ArrayListUnmanaged(u64) = .empty;
+        try samples.append(self.allocator, duration_ns);
+        self.history.putAssumeCapacity(key, samples);
     }
 
-    /// Get statistical summary for a region
+    /// Get statistical summary for a region, over all `getResults` so far
     pub fn getStats(self: Self, name: []const u8) ?ProfileStats {
         const history_list = self.history.get(name) orelse return null;
         if (history_list.items.len == 0) return null;
@@ -402,7 +340,7 @@ pub const ComputeProfiler = struct {
     pub fn printSummary(self: *Self, writer: anytype) !void {
         try writer.print("\n=== Compute Profiling Summary ===\n\n", .{});
 
-        const results = self.getResults() catch return;
+        const results = try self.getResults();
         defer self.allocator.free(results);
 
         for (results) |result| {
@@ -413,7 +351,7 @@ pub const ComputeProfiler = struct {
                 try writer.print("  Bandwidth: {d:.2} GB/s\n", .{bw});
             }
             if (result.throughput) |tp| {
-                try writer.print("  Throughput: {d:.2e} items/s\n", .{tp});
+                try writer.print("  Throughput: {e:.2} items/s\n", .{tp});
             }
             if (result.statistics) |stats| {
                 try writer.print("  Compute invocations: {}\n", .{stats.compute_shader_invocations});
@@ -456,43 +394,6 @@ pub const ProfileScope = struct {
     }
 };
 
-/// Performance counter types (for VK_KHR_performance_query if available)
-pub const PerformanceCounterType = enum {
-    /// GPU clock cycles
-    gpu_cycles,
-    /// Compute shader invocations
-    compute_invocations,
-    /// Memory read bandwidth
-    memory_read_bytes,
-    /// Memory write bandwidth
-    memory_write_bytes,
-    /// Cache hit rate
-    cache_hit_rate,
-    /// ALU utilization
-    alu_utilization,
-    /// Occupancy percentage
-    occupancy,
-    /// Warps/waves launched
-    warps_launched,
-    /// Stall cycles
-    stall_cycles,
-};
-
-/// Performance counter value
-pub const PerformanceCounterValue = union {
-    uint64: u64,
-    float64: f64,
-    percentage: f32,
-};
-
-/// Check if performance queries are available
-pub fn performanceQueriesAvailable(ctx: *Context) bool {
-    // Check for VK_KHR_performance_query extension
-    // This would need extension enumeration in a full implementation
-    _ = ctx;
-    return false; // Conservative default
-}
-
 // =============================================================================
 // Tests
 // =============================================================================
@@ -513,21 +414,13 @@ test "ProfileStats calculations" {
     try std.testing.expectApproxEqAbs(@as(f64, 5.0), stats.maxMs(), 0.001);
 }
 
-test "ProfileResult bandwidth calculation" {
-    // 1 GB transferred in 100ms = 10 GB/s
-    const result = ProfileResult{
-        .name = "test",
-        .duration_ns = 100_000_000, // 100ms
-        .duration_ms = 100.0,
-        .bandwidth_gbps = 10.0,
-    };
-
-    try std.testing.expectApproxEqAbs(@as(f64, 10.0), result.bandwidth_gbps.?, 0.001);
-}
-
 test "ProfilerOptions defaults" {
     const options = ProfilerOptions{};
     try std.testing.expect(options.enable_timestamps);
     try std.testing.expect(!options.enable_statistics);
     try std.testing.expectEqual(@as(u32, 64), options.max_regions);
+}
+
+test {
+    _ = @import("profiling_test.zig");
 }

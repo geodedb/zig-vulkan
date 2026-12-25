@@ -106,11 +106,9 @@ pub const SimpleAllocator = struct {
         requirements: types.MemoryRequirements,
         usage: MemoryUsage,
     ) err.Error!MemoryBlock {
-        const required_properties = getRequiredProperties(usage);
-
-        const memory_type_index = self.findMemoryType(
+        const memory_type_index = self.selectMemoryType(
             requirements.memory_type_bits,
-            required_properties,
+            usage,
         ) orelse return err.Error.NoSuitableMemoryType;
 
         const alloc_info = types.MemoryAllocateInfo{
@@ -138,9 +136,11 @@ pub const SimpleAllocator = struct {
         if (is_host_visible) {
             var ptr: ?*anyopaque = undefined;
             const map_result = self.dispatch.vkMapMemory.?(self.device, memory, 0, requirements.size, 0, &ptr);
-            if (map_result == .success) {
-                block.mapped_ptr = ptr;
+            if (map_result != .success) {
+                self.dispatch.vkFreeMemory.?(self.device, memory, null);
+                return err.fromVkResult(map_result);
             }
+            block.mapped_ptr = ptr;
         }
 
         self.allocations.append(self.host_allocator, block) catch {
@@ -176,30 +176,15 @@ pub const SimpleAllocator = struct {
         self.stats.total_allocated -|= block.size; // Saturating subtract to prevent underflow
     }
 
-    /// Find a suitable memory type
-    fn findMemoryType(
-        self: Self,
-        type_bits: u32,
-        required_properties: types.MemoryPropertyFlags,
-    ) ?u32 {
-        // Vulkan spec guarantees memory_type_count <= VK_MAX_MEMORY_TYPES (32)
-        // Validate this to ensure u5 cast is safe for bit shift operation
-        const type_count = self.memory_properties.memory_type_count;
-        if (type_count > 32) {
-            std.log.err("Invalid memory_type_count {d} exceeds Vulkan maximum of 32", .{type_count});
-            return null;
-        }
-        for (0..type_count) |i| {
-            // Safe cast: i < type_count <= 32, so i fits in u5 (0-31)
-            const idx: u5 = @intCast(i);
-            if ((type_bits & (@as(u32, 1) << idx)) != 0) {
-                const props = self.memory_properties.memory_types[i].property_flags;
-                if (hasRequiredProperties(props, required_properties)) {
-                    return @intCast(i);
-                }
-            }
-        }
-        return null;
+    /// Find the preferred memory type for a usage.
+    ///
+    /// Vulkan guarantees a type that is both HOST_VISIBLE and HOST_COHERENT, but
+    /// none that is HOST_CACHED, so readback prefers cached memory (fast host
+    /// reads) and accepts coherent memory.
+    fn selectMemoryType(self: Self, type_bits: u32, usage: MemoryUsage) ?u32 {
+        if (findMemoryType(&self.memory_properties, type_bits, getRequiredProperties(usage))) |index| return index;
+        if (usage != .gpu_to_cpu) return null;
+        return findMemoryType(&self.memory_properties, type_bits, .{ .host_visible = true, .host_coherent = true });
     }
 
     /// Get allocation statistics
@@ -208,7 +193,8 @@ pub const SimpleAllocator = struct {
     }
 };
 
-/// Get required memory properties for a usage pattern
+/// Get the memory properties for a usage pattern (for `gpu_to_cpu`, the
+/// preferred ones; see `selectMemoryType`)
 fn getRequiredProperties(usage: MemoryUsage) types.MemoryPropertyFlags {
     return switch (usage) {
         .gpu_only => .{ .device_local = true },
@@ -216,6 +202,28 @@ fn getRequiredProperties(usage: MemoryUsage) types.MemoryPropertyFlags {
         .gpu_to_cpu => .{ .host_visible = true, .host_cached = true },
         .cpu_and_gpu => .{ .host_visible = true, .host_coherent = true },
     };
+}
+
+/// Find the first memory type in `type_bits` that has the required properties.
+pub fn findMemoryType(
+    memory_properties: *const types.PhysicalDeviceMemoryProperties,
+    type_bits: u32,
+    required_properties: types.MemoryPropertyFlags,
+) ?u32 {
+    // Vulkan spec guarantees memory_type_count <= VK_MAX_MEMORY_TYPES (32)
+    // Validate this to ensure u5 cast is safe for bit shift operation
+    const type_count = memory_properties.memory_type_count;
+    if (type_count > types.MAX_MEMORY_TYPES) {
+        std.log.err("Invalid memory_type_count {d} exceeds Vulkan maximum of 32", .{type_count});
+        return null;
+    }
+    for (memory_properties.memory_types[0..type_count], 0..) |memory_type, i| {
+        const bit = @as(u32, 1) << @as(u5, @intCast(i));
+        if (type_bits & bit != 0 and hasRequiredProperties(memory_type.property_flags, required_properties)) {
+            return @intCast(i);
+        }
+    }
+    return null;
 }
 
 /// Check if memory properties include required properties
@@ -324,4 +332,45 @@ test "hasRequiredProperties" {
 
     const required2 = types.MemoryPropertyFlags{ .host_cached = true };
     try std.testing.expect(!hasRequiredProperties(available, required2));
+}
+
+const fake = @import("../testing/fake_driver.zig");
+
+test "ENG-8108 readback memory prefers cached and falls back to coherent" {
+    const device: types.MemoryPropertyFlags = .{ .device_local = true };
+    const coherent: types.MemoryPropertyFlags = .{ .host_visible = true, .host_coherent = true };
+    const cached: types.MemoryPropertyFlags = .{ .host_visible = true, .host_cached = true };
+    const all = std.math.maxInt(u32);
+    const cases = [_]struct { flags: types.PhysicalDeviceMemoryProperties, bits: u32, expected: err.Error!u32 }{
+        .{ .flags = fake.memoryProperties(&.{ device, coherent, cached }), .bits = all, .expected = 2 },
+        .{ .flags = fake.memoryProperties(&.{ device, coherent }), .bits = all, .expected = 1 },
+        // The cached type exists, but this buffer cannot use it.
+        .{ .flags = fake.memoryProperties(&.{ device, coherent, cached }), .bits = 0b011, .expected = 1 },
+        .{ .flags = fake.memoryProperties(&.{device}), .bits = all, .expected = err.Error.NoSuitableMemoryType },
+    };
+    for (cases) |case| {
+        fake.reset(.{});
+        const properties = case.flags;
+        var allocator = SimpleAllocator.init(fake.fakeHandle(types.Device, 0x4000), fake.memoryDispatch(), properties, std.testing.allocator);
+        defer allocator.deinit();
+        const block = allocator.allocate(.{ .size = 256, .alignment = 16, .memory_type_bits = case.bits }, .gpu_to_cpu);
+        if (case.expected) |index| {
+            try std.testing.expectEqual(index, (try block).memory_type_index);
+        } else |expected| {
+            try std.testing.expectError(expected, block);
+        }
+    }
+}
+
+test "ENG-8108 failed vkMapMemory frees the memory and returns the error" {
+    const properties = fake.memoryProperties(&.{.{ .host_visible = true, .host_coherent = true }});
+    fake.reset(.{ .map_result = .error_memory_map_failed });
+    var allocator = SimpleAllocator.init(fake.fakeHandle(types.Device, 0x4000), fake.memoryDispatch(), properties, std.testing.allocator);
+    defer allocator.deinit();
+    try std.testing.expectError(
+        err.Error.MemoryMapFailed,
+        allocator.allocate(.{ .size = 256, .alignment = 16, .memory_type_bits = 1 }, .cpu_to_gpu),
+    );
+    try std.testing.expectEqual(@as(i32, 0), fake.state.memory_live);
+    try std.testing.expectEqual(@as(u64, 0), allocator.getStats().allocation_count);
 }

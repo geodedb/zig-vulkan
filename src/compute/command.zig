@@ -312,24 +312,7 @@ pub const TimestampQuery = struct {
 
     /// Get timestamp results (returns timestamps in nanoseconds)
     pub fn getResults(self: Self, allocator: std.mem.Allocator, first_query: u32, count: u32) err.Error![]u64 {
-        const results = allocator.alloc(u64, count) catch return err.Error.OutOfHostMemory;
-        errdefer allocator.free(results);
-
-        const result = self.dispatch.vkGetQueryPoolResults.?(
-            self.device,
-            self.handle,
-            first_query,
-            count,
-            count * @sizeOf(u64),
-            @ptrCast(results.ptr),
-            @sizeOf(u64),
-            .{ .result_64 = true, .wait = true },
-        );
-
-        if (result != .success) {
-            allocator.free(results);
-            return err.fromVkResult(result);
-        }
+        const results = try self.getTicks(allocator, first_query, count);
 
         // Convert to nanoseconds using timestamp period
         // Validate and cap to prevent overflow/NaN issues
@@ -350,13 +333,34 @@ pub const TimestampQuery = struct {
 
     /// Get elapsed time between two queries in nanoseconds
     pub fn getElapsedNs(self: Self, allocator: std.mem.Allocator, start_query: u32, end_query: u32) err.Error!u64 {
-        const results = try self.getResults(allocator, start_query, end_query - start_query + 1);
-        defer allocator.free(results);
+        const ticks = try self.getTicks(allocator, start_query, end_query - start_query + 1);
+        defer allocator.free(ticks);
+        return self.ticksToNs(ticks[0], ticks[ticks.len - 1]);
+    }
 
-        const start_ts = results[0];
-        const end_ts = results[results.len - 1];
+    /// Get the raw counter values
+    pub fn getTicks(self: Self, allocator: std.mem.Allocator, first_query: u32, count: u32) err.Error![]u64 {
+        const results = allocator.alloc(u64, count) catch return err.Error.OutOfHostMemory;
+        errdefer allocator.free(results);
+        const result = self.dispatch.vkGetQueryPoolResults.?(
+            self.device,
+            self.handle,
+            first_query,
+            count,
+            count * @sizeOf(u64),
+            @ptrCast(results.ptr),
+            @sizeOf(u64),
+            .{ .result_64 = true, .wait = true },
+        );
+        if (result != .success) return err.fromVkResult(result);
+        return results;
+    }
 
-        return if (end_ts >= start_ts) end_ts - start_ts else 0;
+    /// The time between two counter values. Their difference converts exactly,
+    /// while the counter itself often has more digits than a float.
+    pub fn ticksToNs(self: Self, start: u64, end: u64) u64 {
+        const ns = @as(f64, @floatFromInt(end -| start)) * self.timestamp_period;
+        return std.math.lossyCast(u64, ns);
     }
 };
 
@@ -442,11 +446,16 @@ pub const PipelineStatisticsQuery = struct {
     const Self = @This();
 
     /// Create a pipeline statistics query pool
+    ///
+    /// Returns `FeatureNotPresent` unless the context was created with
+    /// `Options.features.pipeline_statistics`. All statistics but the compute
+    /// shader invocations need a queue that supports graphics.
     pub fn init(ctx: *Context, query_count: u32, statistics_flags: PipelineStatisticsFlags) err.Error!Self {
         const stats_count = statistics_flags.count();
         if (stats_count == 0) {
-            return err.Error.InvalidValue;
+            return err.Error.InvalidArgument;
         }
+        if (!ctx.options.features.pipeline_statistics) return err.Error.FeatureNotPresent;
 
         const create_info = types.QueryPoolCreateInfo{
             .query_type = .pipeline_statistics,
@@ -481,7 +490,7 @@ pub const PipelineStatisticsQuery = struct {
 
     /// Begin a statistics query
     pub fn begin(self: Self, cmd: types.CommandBuffer, query_index: u32) void {
-        self.dispatch.vkCmdBeginQuery.?(cmd, self.handle, query_index, 0);
+        self.dispatch.vkCmdBeginQuery.?(cmd, self.handle, query_index, .{});
     }
 
     /// End a statistics query
@@ -489,7 +498,8 @@ pub const PipelineStatisticsQuery = struct {
         self.dispatch.vkCmdEndQuery.?(cmd, self.handle, query_index);
     }
 
-    /// Get raw results for a query
+    /// Get raw results for a query, waiting for them. The query must have been
+    /// ended by a submitted command buffer, or this waits forever.
     pub fn getRawResults(self: Self, allocator: std.mem.Allocator, query_index: u32) err.Error![]u64 {
         const results = allocator.alloc(u64, self.stats_per_query) catch return err.Error.OutOfHostMemory;
         errdefer allocator.free(results);
@@ -505,10 +515,7 @@ pub const PipelineStatisticsQuery = struct {
             .{ .result_64 = true, .wait = true },
         );
 
-        if (result != .success and result != .not_ready) {
-            allocator.free(results);
-            return err.fromVkResult(result);
-        }
+        if (result != .success) return err.fromVkResult(result);
 
         return results;
     }
